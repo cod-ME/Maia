@@ -32,6 +32,17 @@ pub fn socket_path() -> PathBuf {
     dir.join(format!("maia-{uid}-{display}.sock"))
 }
 
+/// Whether no other window of this session has claimed the tabs and panels kept between
+/// runs. Claimed by a lock on a file, which goes with the process however it ends.
+pub fn first() -> bool {
+    let Ok(f) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(socket_path().with_extension("lock")) else { return true };
+    // SAFETY: a lock on a file this process has open.
+    let mine = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    // Held for as long as the process runs.
+    std::mem::forget(f);
+    mine
+}
+
 /// Hand `paths` to the Maia listening at `sock`. True when it took them.
 pub fn forward_to(sock: &Path, paths: &[PathBuf]) -> bool {
     forward(sock, &if paths.is_empty() { Request::Focus } else { Request::Open(paths.to_vec()) })

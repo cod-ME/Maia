@@ -653,6 +653,15 @@ pub fn set_default(app_id: &str, mime: &str) -> Result<(), String> {
         .and_then(|s| if s.success() { Ok(()) } else { Err("xdg-mime failed".into()) })
 }
 
+/// Spawn a small window for another app: the folder at each path, or, with `select`, the
+/// folder they are all in, with them selected.
+pub fn simple_window(paths: &[PathBuf], select: bool) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut c = Command::new(exe);
+    c.arg(if select { "--select" } else { "--simple" }).arg("--").args(paths);
+    spawn_detached(c)
+}
+
 /// Spawn another Maia window showing `path`.
 pub fn new_window(path: &Path) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;

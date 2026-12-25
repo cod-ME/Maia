@@ -7,6 +7,7 @@ mod appearance;
 mod calendar;
 mod clipfile;
 mod checksum;
+mod cheatsheet;
 mod codesearch;
 mod archive;
 mod archwrite;
@@ -174,6 +175,8 @@ Options:
   --uninstall      Remove the launcher entry and installed binary
   --update         Update to the latest release on GitHub, if there is a newer one
   --window PATH    Open PATH in a new window
+  --simple PATH    Open PATH in a small window: the sidebar, the path and the list
+  --select PATH... As --simple, showing the folder PATH is in with it selected
   -h, --help       Show this help
   -V, --version    Show the version
 ";
@@ -182,6 +185,9 @@ fn main() {
     memory::tune();
     let mut paths: Vec<PathBuf> = vec![];
     let mut new_window = false;
+    // A small window: Some(true) shows where the paths are, with them selected.
+    let mut simple: Option<bool> = None;
+    let mut from_app = false;
     // Paths need not be UTF-8 (std::env::args would stop Maia at the first that isn't),
     // and everything after `--` is a path, whatever it starts with.
     let mut args = std::env::args_os().skip(1);
@@ -265,6 +271,10 @@ fn main() {
                 }
                 return;
             }
+            // What the launcher entry adds: a folder it is given comes from another app.
+            "--from-app" => from_app = true,
+            "--simple" => simple = Some(false),
+            "--select" => simple = Some(true),
             "--window" => {
                 new_window = true;
                 if let Some(p) = args.next() {
@@ -278,6 +288,21 @@ fn main() {
                 paths.push(p);
             }
         }
+    }
+    if from_app && !paths.is_empty() && simple.is_none() && config::load_config().apps_own_window {
+        simple = Some(false);
+        // A window each; this process is the first one's.
+        for p in paths.drain(1..).take(7) {
+            let _ = mime::simple_window(std::slice::from_ref(&p), false);
+        }
+    }
+    if let Some(select) = simple {
+        return small(paths, select);
+    }
+    // Several windows at once: the first one started has the session (the tabs it left are
+    // brought back and kept again), those after it start at home.
+    if !new_window && paths.is_empty() && !config::load_config().single_instance && !single::first() {
+        paths.push(fsx::home());
     }
     // A launch that isn't asking for its own window hands its folders to the open one.
     let listener = if new_window || !config::load_config().single_instance {
@@ -294,10 +319,25 @@ fn main() {
         portal::refresh();
     });
     runner::run(
-        runner::Options { title: "Maia", app_id: if cfg!(feature = "testkit") { "io.github.yappologistic.Maia.test" } else { "io.github.yappologistic.Maia" }, size: [1240.0, 780.0], min_size: [520.0, 340.0], icon: install::window_icon(), picker: None },
+        runner::Options { title: "Maia", app_id: if cfg!(feature = "testkit") { "io.github.yappologistic.Maia.test" } else { "io.github.yappologistic.Maia" }, size: [1240.0, 780.0], min_size: [520.0, 340.0], icon: install::window_icon(), picker: None, simple: None },
         paths,
         listener,
     );
+}
+
+/// A window made for one errand of another app's: a folder it opened, or (`select`) the
+/// folder the paths are in, with them selected. No session, no tour, no single instance.
+fn small(paths: Vec<PathBuf>, select: bool) {
+    let items = if select { paths.clone() } else { vec![] };
+    let dir = match paths.into_iter().next() {
+        Some(p) if select => p.parent().map(PathBuf::from).unwrap_or(p),
+        Some(p) => p,
+        None => fsx::home(),
+    };
+    picker::begin();
+    // A class of its own, for window rules, as the Open and Save dialog has.
+    let app_id = if cfg!(feature = "testkit") { "io.github.yappologistic.Maia.test" } else { "io.github.yappologistic.Maia.Simple" };
+    runner::run(runner::Options { title: "Maia", app_id, size: [980.0, 640.0], min_size: [520.0, 340.0], icon: install::window_icon(), picker: None, simple: Some(items) }, vec![dir], None);
 }
 
 /// A picker window for the request on standard input; its answer goes to standard
@@ -328,6 +368,6 @@ fn pick() {
     // A class of its own, for window rules: a compositor can float and size dialogs.
     let title: &'static str = Box::leak(p.title().into_boxed_str());
     let app_id = if cfg!(feature = "testkit") { "io.github.yappologistic.Maia.test" } else { "io.github.yappologistic.Maia.Picker" };
-    runner::run(runner::Options { title, app_id, size: [980.0, 640.0], min_size: [520.0, 340.0], icon: install::window_icon(), picker: Some(Box::new(p)) }, vec![start], None);
+    runner::run(runner::Options { title, app_id, size: [980.0, 640.0], min_size: [520.0, 340.0], icon: install::window_icon(), picker: Some(Box::new(p)), simple: None }, vec![start], None);
     picker::write_answer(&mut unsafe { std::fs::File::from_raw_fd(answer) });
 }

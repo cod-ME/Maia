@@ -376,7 +376,7 @@ pub fn request(m: &Msg) -> Option<Request> {
 /// Answer calls on `bus` until it closes, handing what they ask to `tx`.
 pub fn answer(bus: Bus, tx: Sender<Request>, wake: impl Fn()) {
     serve_calls(bus, |r| {
-        let sent = tx.send(r).is_ok();
+        let sent = own_window(&r) || tx.send(r).is_ok();
         wake();
         sent
     });
@@ -444,12 +444,47 @@ pub fn headless(address: &str, sock: &Path, open_window: impl Fn(&Request)) -> b
     }
     let _ = bus.s.set_read_timeout(Some(std::time::Duration::from_secs(300)));
     serve_calls(bus, |r| {
+        if own_window(&r) {
+            return true;
+        }
         if !crate::single::forward(sock, &r) {
             open_window(&r);
         }
         true
     });
     true
+}
+
+/// Folders and "Show in folder" in small windows of their own, one for each folder, when
+/// Options has other apps' requests so. False leaves the request to the main window
+/// (properties always go there).
+fn own_window(r: &Request) -> bool {
+    // Tests would start themselves.
+    if cfg!(test) || !crate::config::load_config().apps_own_window {
+        return false;
+    }
+    match r {
+        Request::Open(paths) if !paths.is_empty() => paths.iter().take(8).for_each(|p| {
+            let _ = crate::mime::simple_window(std::slice::from_ref(p), false);
+        }),
+        Request::Show(paths) if !paths.is_empty() => by_folder(paths).into_iter().take(8).for_each(|items| {
+            let _ = crate::mime::simple_window(&items, true);
+        }),
+        _ => return false,
+    }
+    true
+}
+
+/// The items to show, those of each folder together, in the order first asked for.
+pub fn by_folder(paths: &[PathBuf]) -> Vec<Vec<PathBuf>> {
+    let mut out: Vec<Vec<PathBuf>> = vec![];
+    for p in paths.iter().filter(|p| std::fs::symlink_metadata(p).is_ok()) {
+        match out.iter_mut().find(|v| v[0].parent() == p.parent()) {
+            Some(v) => v.push(p.clone()),
+            None => out.push(vec![p.clone()]),
+        }
+    }
+    out
 }
 
 /// A window of Maia's own, started for `r` when no window was there to take it: the

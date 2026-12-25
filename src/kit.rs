@@ -287,6 +287,14 @@ pub fn hotkey(p: &egui::Painter, right: Pos2, text: &str, pal: &Palette) -> f32 
     total
 }
 
+/// The width `hotkey` takes for `text`.
+pub fn hotkey_width(p: &egui::Painter, text: &str, pal: &Palette) -> f32 {
+    let font = FontId::proportional(10.5);
+    let parts: Vec<f32> = text.split(", ").map(|k| caps_layout(p, k, 0.0, 0.0, &font, pal).1).collect();
+    let comma = p.layout_no_wrap(",".into(), font, pal.text_dim).size().x + 4.0;
+    parts.iter().sum::<f32>() + comma * parts.len().saturating_sub(1) as f32
+}
+
 /// A rule of short dashes: a division inside one thing, not between two.
 pub fn dashed_rule(p: &egui::Painter, a: Pos2, b: Pos2, pal: &Palette) {
     p.extend(Shape::dashed_line(&[a, b], Stroke::new(1.0, pal.border), 4.0, 3.0));

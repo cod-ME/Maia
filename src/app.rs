@@ -278,7 +278,7 @@ pub struct App {
     pub queue: std::sync::Arc<ops::Queue>,
     /// Moves that Undo or Redo handed to a job, by job: what to record when it ends.
     pub job_steps: HashMap<u64, crate::redo::Step>,
-    pub theme_applied: (theme::ThemeName, f32, f32, bool, bool, bool),
+    pub theme_applied: (theme::ThemeName, f32, f32, bool, bool, bool, Option<egui::Color32>),
     pub ctx: egui::Context,
     pub fresh: bool,
     /// Set to close the window at the end of the frame.
@@ -291,6 +291,8 @@ pub struct App {
     pub font_applied: String,
     /// Panel rectangles as drawn, easing toward the split layout (splits and closes animate).
     pub shown_rects: std::collections::HashMap<u64, egui::Rect>,
+    /// Where those are easing to: a terminal is told its size there, not at each step.
+    pub goal_rects: std::collections::HashMap<u64, egui::Rect>,
     /// Panels along the top edge: their tab strips live in the title bar.
     pub title_tab_panels: Vec<u64>,
     /// What tells same-named tabs apart, by tab id, and the tabs it was worked out for.
@@ -353,8 +355,13 @@ pub struct App {
     pub errands: crate::errands::Runner,
     /// Files gathered to move or copy together, for this session.
     pub shelf: crate::shelf::Shelf,
-    /// The terminal under the panels.
-    pub terminal: crate::terminal::Pane,
+    /// A small window another app asked for: one folder, no tabs or extras (`lean`).
+    pub simple: bool,
+    /// The cheatsheet is docked at the window's right.
+    pub cheatsheet: bool,
+    cfg_mtime: Option<std::time::SystemTime>,
+    /// The height a terminal was last dragged to, which the next one opens at.
+    pub terminal_height: f32,
     /// The desktop's light or dark preference as the portal last said, and as last applied.
     appearance: std::sync::Arc<std::sync::atomic::AtomicU8>,
     appearance_seen: u8,
@@ -403,7 +410,7 @@ impl App {
         let first = [config::config_path(), config::userdata_path(), config::session_path()].iter().all(|p| !p.exists());
         let cfg = config::load_config();
         let ud = config::load_userdata();
-        let mut pal = theme::palette(cfg.theme);
+        let mut pal = theme::palette_with(cfg.theme, cfg.accent(cfg.theme));
         if !cfg.syntax_theme {
             pal.syntax = theme::Syntax::classic(pal.dark);
         }
@@ -454,7 +461,7 @@ impl App {
             undo_keep: crate::undofile::Keeper::new((!cfg!(test)).then(crate::undofile::path), &ctx),
             queue: Default::default(),
             job_steps: HashMap::new(),
-            theme_applied: (cfg.theme, cfg.font_size, cfg.spacing, cfg.animations, cfg.syntax_theme, cfg.round_corners),
+            theme_applied: (cfg.theme, cfg.font_size, cfg.spacing, cfg.animations, cfg.syntax_theme, cfg.round_corners, cfg.accent(cfg.theme)),
             ctx: ctx.clone(),
             fresh: true,
             quit: false,
@@ -463,6 +470,7 @@ impl App {
             preview_theme: None,
             font_applied: format!("{}\u{1f}{}", font_family, cfg_mono),
             shown_rects: Default::default(),
+            goal_rects: Default::default(),
             title_tab_panels: vec![],
             tab_hints: (0, Default::default()),
             tab_ghosts: vec![],
@@ -494,7 +502,10 @@ impl App {
             dialog_result: None,
             errands: Default::default(),
             shelf: Default::default(),
-            terminal: crate::terminal::Pane::new(session.terminal_height),
+            simple: false,
+            cheatsheet: session.cheatsheet && !crate::picker::picking(),
+            cfg_mtime: config::mtime(&config::config_path()),
+            terminal_height: session.terminal_height,
             appearance: Default::default(),
             appearance_seen: crate::appearance::UNKNOWN,
             other_theme: None,
@@ -587,6 +598,11 @@ impl App {
 
     pub fn tab(&mut self) -> &mut Tab {
         self.panel().tab_mut()
+    }
+
+    /// The active panel's terminal.
+    pub fn term(&self) -> Option<&crate::terminal::Pane> {
+        self.panels.get(&self.active).map(|p| &p.term)
     }
 
     /// Pinned items keep their pin under a new name in the same folder.
@@ -730,9 +746,11 @@ impl App {
     pub fn set_default_fm(&mut self, on: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         self.default_fm.store(if on { 2 } else { 1 }, Relaxed);
-        let (state, notes, ctx) = (self.default_fm.clone(), self.notes.clone(), self.ctx.clone());
+        let (state, notes, ctx, picker_on) = (self.default_fm.clone(), self.notes.clone(), self.ctx.clone(), self.picker_on.clone());
         std::thread::spawn(move || {
             let r = if on { crate::install::set_default() } else { crate::install::unset_default() };
+            // The Open and Save dialog may have come or gone with it.
+            picker_on.store(0, Relaxed);
             let msg = r.unwrap_or_else(|e| format!("Couldn't change the default file manager: {e}"));
             state.store(if crate::install::is_default() { 2 } else { 1 }, Relaxed);
             notes.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
@@ -951,7 +969,7 @@ impl App {
     /// days on its way to 30, and that must not take what 30 would keep.
     fn age_trash(&mut self) {
         // The main window's job: a picker is open for a few seconds.
-        if self.picker.is_some() {
+        if self.lean() {
             return;
         }
         const EVERY: Duration = Duration::from_secs(6 * 3600);
@@ -1289,10 +1307,19 @@ impl App {
         let mut leaves = vec![];
         tree.leaves(&mut leaves);
         new_panels.retain(|id, _| leaves.contains(id));
-        self.panels = new_panels;
+        // The shells running in the panels there were go on in the new ones.
+        let mut before = vec![];
+        self.tree.leaves(&mut before);
+        let old = std::mem::replace(&mut self.panels, new_panels);
+        let shells: Vec<crate::terminal::Pane> = {
+            let mut old = old;
+            before.iter().filter_map(|id| old.remove(id)).map(|p| p.term).collect()
+        };
         self.tree = tree;
         self.active = ids.get(l.active).copied().filter(|id| self.panels.contains_key(id)).unwrap_or_else(|| self.tree.first_leaf());
         self.prev_active = self.active;
+        let wanted: Vec<u64> = l.panels.iter().zip(&ids).filter(|(p, _)| p.terminal).map(|(_, id)| *id).collect();
+        crate::terminal::rehome(self, shells, &wanted);
         if let Some([w, h]) = l.window_size {
             if !self.fresh || !l.maximized {
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
@@ -1309,13 +1336,14 @@ impl App {
     pub fn save_all(&mut self, ctx: &egui::Context) {
         if self.cfg_dirty {
             let _ = config::save_json(&config::config_path(), &self.cfg);
+            self.cfg_mtime = config::mtime(&config::config_path());
             self.cfg_dirty = false;
         }
         if self.ud_dirty {
             self.save_userdata();
         }
         if self.save_session {
-            let s = Session { layout: Some(self.layout_snap(ctx)), sidebar: self.sidebar, sidebar_width: self.sidebar_width - crate::ui::SIDEBAR_MARGINS, terminal_height: self.terminal.height };
+            let s = Session { layout: Some(self.layout_snap(ctx)), sidebar: self.sidebar, sidebar_width: self.sidebar_width - crate::ui::SIDEBAR_MARGINS, terminal_height: self.terminal_height, cheatsheet: self.cheatsheet };
             let _ = config::save_json(&config::session_path(), &s);
         }
         self.last_save = Instant::now();
@@ -1343,6 +1371,35 @@ impl App {
             self.ud_mtime = m;
             self.refresh_recents();
         }
+        // Options changed in another window hold here too; left as they were, the next
+        // change made here would have written them back.
+        let m = config::mtime(&config::config_path());
+        if m.is_some() && m != self.cfg_mtime && !self.cfg_dirty {
+            self.cfg_mtime = m;
+            if let Some(c) = config::reload_config() {
+                self.cfg = c;
+                self.set_config_changed();
+                self.cfg_dirty = false;
+            }
+        }
+    }
+
+    /// Select `items` in the folder shown, once it is listed.
+    pub fn show_selected(&mut self, items: Vec<PathBuf>) {
+        if items.is_empty() {
+            return;
+        }
+        let t = self.tab();
+        t.pending_restore = Some(tab::HistState { path: t.path.clone(), cursor: items.first().cloned(), selected: items, scroll: 0.0 });
+        t.scroll_to_cursor = true;
+        t.reload();
+    }
+
+    /// A window for one errand of another app's, the Open and Save dialog or a folder it
+    /// asked to show: the sidebar, the path and the list, without tabs, panels, terminals
+    /// or menus.
+    pub fn lean(&self) -> bool {
+        self.simple || self.picker.is_some()
     }
 
     /// Match the desktop's light or dark: back to the theme last left, when it fits, else
@@ -1423,7 +1480,11 @@ impl App {
             crate::ui::POPUPS.with(|c| c.borrow_mut().clear());
         }
         self.heal();
-        let t = (self.preview_theme.unwrap_or(self.cfg.theme), self.cfg.font_size, self.cfg.spacing, self.cfg.animations, self.cfg.syntax_theme, self.cfg.round_corners);
+        // Only the panel with the keyboard can have its terminal take it.
+        let active = self.active;
+        self.panels.values_mut().filter(|p| p.id != active).for_each(|p| p.term.focused = false);
+        let name = self.preview_theme.unwrap_or(self.cfg.theme);
+        let t = (name, self.cfg.font_size, self.cfg.spacing, self.cfg.animations, self.cfg.syntax_theme, self.cfg.round_corners, self.cfg.accent(name));
         self.preview_theme = None;
         crate::icons::set_enabled(self.cfg.system_icons);
         // One wheel notch scrolls three rows (eased out by egui over ~100 ms).
@@ -1441,7 +1502,7 @@ impl App {
         // runner makes after this frame (still drawn in the old one).
         let only_theme = t.0 != self.theme_applied.0 && (t.1, t.2, t.3, t.4, t.5) == (self.theme_applied.1, self.theme_applied.2, self.theme_applied.3, self.theme_applied.4, self.theme_applied.5);
         if t != self.theme_applied && (!only_theme || self.wash.theme_changing(&ctx, self.cfg.animations)) {
-            self.pal = theme::palette(t.0);
+            self.pal = theme::palette_with(t.0, t.6);
             if !t.4 {
                 self.pal.syntax = theme::Syntax::classic(self.pal.dark);
             }
@@ -1930,8 +1991,8 @@ impl App {
             }
             return;
         }
-        // The terminal pane, while it has the keyboard, takes every key.
-        if self.terminal.focused {
+        // The active panel's terminal, while it has the keyboard, takes every key.
+        if self.term().is_some_and(|t| t.focused) {
             crate::terminal::keys(self, ctx, &events);
             return;
         }
@@ -2274,6 +2335,13 @@ impl App {
         // Every command below may index the active panel directly: make sure it exists.
         let _ = self.panel();
         let ctx = self.ctx.clone();
+        if self.lean() && !crate::commands::lean(cmd) {
+            // Closing the one tab there is closes the window, as an app's dialog does.
+            if cmd == Cmd::CloseTab {
+                if self.picker.is_some() { crate::picker::cancel(self) } else { self.quit = true }
+            }
+            return;
+        }
         // Drives aren't files: in the Computer view nothing can be cut, deleted, linked or
         // duplicated (a mounted volume's root would take its whole contents with it).
         if tab::is_place(&self.panel().path()) && matches!(cmd, Cmd::Cut | Cmd::Trash | Cmd::DeletePermanent | Cmd::Duplicate | Cmd::CreateLink | Cmd::Paste | Cmd::PasteEarlier | Cmd::Rename) {
@@ -2388,8 +2456,11 @@ impl App {
                 }
             }
             Cmd::TerminalPanel => crate::terminal::toggle(self),
-            Cmd::NewTerminal => crate::terminal::new_shell(self),
-            Cmd::CloseTerminal => crate::terminal::close_shell(self, self.terminal.cur),
+            Cmd::TerminalAll => crate::terminal::toggle_all(self),
+            Cmd::NewTerminal => crate::terminal::new_shell(self, self.active, None),
+            Cmd::NewTerminalBash => crate::terminal::new_shell(self, self.active, Some("bash")),
+            Cmd::NewTerminalZsh => crate::terminal::new_shell(self, self.active, Some("zsh")),
+            Cmd::CloseTerminal => crate::terminal::close_shell(self, self.active, self.term().map_or(0, |t| t.cur)),
             Cmd::NextTerminal => crate::terminal::switch(self, 1),
             Cmd::PrevTerminal => crate::terminal::switch(self, -1),
             Cmd::FindInTerminal => crate::terminal::find(self),
@@ -3246,6 +3317,9 @@ impl App {
                     self.actions.push(Action::StartJob(OpKind::Extract { archive: a, members: vec![], dest }));
                 }
             }
+            Cmd::ExtractTo => crate::copyto::open_extract(self),
+            Cmd::Cheatsheet => self.cheatsheet = !self.cheatsheet,
+            Cmd::EditShortcuts => self.popup = Popup::options_at(crate::popups::Section::Keys),
             Cmd::ConvertJpg | Cmd::ConvertPng | Cmd::ConvertWebp | Cmd::ConvertPdf | Cmd::ConvertMp3 | Cmd::ConvertOpus | Cmd::ConvertFlac | Cmd::ConvertMp4 | Cmd::ConvertWebm | Cmd::ConvertSoundMp3 | Cmd::MergePdfs | Cmd::SplitPdf => {
                 if let Some(to) = crate::convert::Target::of(cmd) {
                     crate::convert::start(self, to);
@@ -4029,6 +4103,16 @@ impl App {
                 let dev = tab::drive_dev(&path).unwrap_or_default().to_string();
                 self.drive_op(crate::drives::Op::Mount, &dev, Some((panel, true)));
             }
+            // One folder at a time in a window made for another app.
+            Action::NewTab { panel, path, select, .. } if self.lean() => {
+                self.navigate(panel, path.clone());
+                if let (Some(s), Some(p)) = (select, self.panels.get_mut(&panel)) {
+                    let t = p.tab_mut();
+                    t.pending_restore = Some(tab::HistState { path, cursor: Some(s.clone()), selected: vec![s], scroll: 0.0 });
+                    t.scroll_to_cursor = true;
+                }
+            }
+            Action::Split { panel, path, .. } if self.lean() => self.navigate(panel, path),
             Action::NewTab { panel, path, select, focus } => {
                 let mut t = self.make_tab(path.clone());
                 match select {
@@ -4058,6 +4142,7 @@ impl App {
                 if self.tree.split(panel, id, side) {
                     self.panels.insert(id, Panel::new(id, t));
                     self.focus_panel(id);
+                    crate::terminal::join(self, id);
                 }
             }
             Action::Activate { panel, idx, mods } => self.activate(panel, idx, mods),
@@ -4289,10 +4374,14 @@ impl App {
         }
         // Empty source panel closes.
         if self.panels.get(&from).map(|p| p.tabs.is_empty()).unwrap_or(false) {
-            self.panels.remove(&from);
+            let shells = self.panels.remove(&from).map(|p| p.term);
             self.tree.remove(from);
             if self.active == from {
                 self.active = self.tree.first_leaf();
+            }
+            // Its shells go where its tab went.
+            if let (Some(pane), Some(p)) = (shells, self.panels.get_mut(&self.active)) {
+                p.term.adopt(pane);
             }
         }
     }
@@ -4377,7 +4466,7 @@ impl App {
             return;
         }
         // A picker's one folder is not how the project was left.
-        if self.picker.is_none() {
+        if !self.lean() {
             self.keep_workspace();
         }
         let ctx = self.ctx.clone();

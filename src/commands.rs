@@ -199,8 +199,11 @@ commands! {
     ComparePanels, "compare_panels", Panels, "Compare Panels", "Mark what only one panel has, what is newer and what differs in size.", [];
     SelectDifferences, "select_differences", Panels, "Select Differences", "Select the entries Compare Panels marks in this panel.", [];
     SyncPanels, "sync_to_other_panel", Panels, "Sync To Other Panel", "Copy what is missing or newer here into the other panel's folder.", [];
-    TerminalPanel, "terminal_panel", Panels, "Terminal Panel", "Show a terminal under the files that follows the folder shown.", ["Ctrl+Backtick"];
-    NewTerminal, "new_terminal", Panels, "New Terminal", "Open another shell in the terminal panel, in the folder shown. Ctrl+Shift+T does it too while the terminal has the keyboard.", [];
+    TerminalPanel, "terminal_panel", Panels, "Terminal Panel", "Show a terminal under this panel's files that follows the folder shown.", ["Ctrl+Backtick"];
+    TerminalAll, "terminal_all", Panels, "Terminal In Every Panel", "Open a terminal under each split panel, or close them all once every one has its own.", [];
+    NewTerminal, "new_terminal", Panels, "New Terminal", "Open another shell in this panel's terminal, in the folder shown. Ctrl+Shift+T does it too while the terminal has the keyboard.", [];
+    NewTerminalBash, "new_terminal_bash", Panels, "New Terminal (bash)", "Open a bash in this panel's terminal, whichever shell Options has.", [];
+    NewTerminalZsh, "new_terminal_zsh", Panels, "New Terminal (zsh)", "Open a zsh in this panel's terminal, whichever shell Options has.", [];
     CloseTerminal, "close_terminal", Panels, "Close Terminal", "Close the shell shown in the terminal panel; the panel closes with the last one. Ctrl+Shift+W in the terminal.", [];
     NextTerminal, "next_terminal", Panels, "Next Terminal", "Show the next shell in the terminal panel. Ctrl+Shift+PageDown in the terminal.", [];
     PrevTerminal, "prev_terminal", Panels, "Previous Terminal", "Show the shell before in the terminal panel. Ctrl+Shift+PageUp in the terminal.", [];
@@ -352,6 +355,7 @@ commands! {
     UndoHistory, "undo_history", Files, "Undo History…", "The changes Undo can take back, newest first; take back several at once.", ["Ctrl+Alt+Z"];
     EmptyTrash, "empty_trash", Files, "Empty Trash", "Permanently remove everything in the trash (asks first).", [];
     ExtractHere, "extract_here", Files, "Extract Here", "Unpack the selected archives (or what is selected inside one) beside them.", [];
+    ExtractTo, "extract_to", Files, "Extract To…", "Unpack the selected archives (or what is selected inside one) into a folder picked as in Go To, or a new one typed there.", [];
     CompressZip, "compress_zip", Files, "Compress To Zip", "Pack the selection into a .zip archive.", [];
     CompressTarGz, "compress_tar_gz", Files, "Compress To Tar.gz", "Pack the selection into a .tar.gz archive.", [];
     CompressTarXz, "compress_tar_xz", Files, "Compress To Tar.xz", "Pack the selection into a .tar.xz archive.", [];
@@ -388,6 +392,8 @@ commands! {
     MainMenu, "main_menu", Misc, "Main Menu", "Open the main menu.", ["F10"];
     QuickMenu, "quick_menu", Misc, "Quick Menu", "Your starred commands in a small menu.", [];
     NewWindow, "new_window", Misc, "New Window", "Open another window.", [];
+    Cheatsheet, "cheatsheet", Misc, "Shortcut Cheatsheet", "Keep the shortcuts in sight beside the files, as they are set now, while you go on working; again to put it away.", ["F1"];
+    EditShortcuts, "edit_shortcuts", Misc, "Edit Shortcuts", "Options at the page that lists every command with its shortcuts, to add, change or remove them.", [];
     Hints, "click_by_letters", Misc, "Click By Letters", "Tag every control with letters; type a tag to click it, a capital last letter to right-click.", ["Ctrl+J"];
     Quit, "quit", Misc, "Quit", "Close this window.", ["Ctrl+Q"];
     FontBigger, "font_bigger", Misc, "Increase Font Size", "Make text larger.", ["Ctrl+Shift+Equals"];
@@ -402,6 +408,17 @@ commands! {
     Welcome, "welcome_tour", Misc, "Welcome Tour", "The pages shown on the first start: what Maia does, and a few choices to make it yours.", [];
     WhatsNew, "whats_new", Misc, "What's New in Maia", "What this version added, with the main changes shown at work.", [];
     About, "about", Misc, "About Maia", "Version and credits.", [];
+}
+
+/// Whether a command does anything in a window made for one errand of another app's
+/// (`App::lean`): not those about tabs, panels, terminals, layouts or Maia itself.
+pub fn lean(c: Cmd) -> bool {
+    !matches!(c.info().cat, Cat::Tabs | Cat::Panels | Cat::Layouts)
+        && !matches!(
+            c,
+            Cmd::OpenInNewTab | Cmd::OpenInRightSplit | Cmd::OpenInBottomSplit | Cmd::RecentProjects | Cmd::GitHubProfile | Cmd::MainMenu | Cmd::QuickMenu | Cmd::Cheatsheet | Cmd::Welcome | Cmd::WhatsNew | Cmd::Install | Cmd::Uninstall | Cmd::SetDefault
+                | Cmd::AddToShelf | Cmd::ShelfMoveHere | Cmd::ShelfCopyHere | Cmd::ClearShelf
+        )
 }
 
 // ---------------------------------------------------------------- hotkeys

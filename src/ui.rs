@@ -27,7 +27,7 @@ pub const SIDEBAR_MARGINS: f32 = 9.0;
 /// Air between a panel card's top edge and its first row (the toolbar, or its own tab
 /// strip), so its controls sit as far in from the top as from the sides. None in a narrow
 /// window (a small gutter), where every point is the list's.
-fn card_top() -> f32 {
+pub fn card_top() -> f32 {
     if crate::kit::gutter() >= 6.0 { 3.0 } else { 0.0 }
 }
 
@@ -471,6 +471,8 @@ impl App {
                 .frame(egui::Frame::NONE.fill(pal.canvas))
                 .show(root, |ui| self.title_bar(ui))
         });
+        // ------------------------------------------------ cheatsheet (docked at the right)
+        crate::cheatsheet::dock(self, &ctx);
         // ------------------------------------------------ shelf (only while it holds something)
         let full = !self.shelf.items.is_empty();
         let open = if self.cfg.animations { ctx.animate_bool_with_time(Id::new("shelf open"), full, 0.13) } else if full { 1.0 } else { 0.0 };
@@ -491,8 +493,8 @@ impl App {
             let full = ui.max_rect();
             let mut leaves = vec![];
             let mut dividers = vec![];
-            let panels = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - crate::terminal::room(self, full)));
-            self.tree.layout(panels, g, &mut leaves, &mut dividers, &mut vec![]);
+            self.tree.layout(full, g, &mut leaves, &mut dividers, &mut vec![]);
+            self.goal_rects = leaves.iter().copied().collect();
             // Panels still too small to lay out while they grow in: background only.
             let mut growing = std::collections::HashSet::new();
             // Ease each panel's rectangle toward its layout slot. A new panel grows out of
@@ -578,9 +580,6 @@ impl App {
                     }
                 }
             }
-            // The terminal below, its top following the panels' eased edge.
-            let above = leaves.iter().map(|(_, r)| r.bottom()).fold(full.top(), f32::max);
-            crate::terminal::pane(self, ui, full, above);
             // Tab drag: dock compass over the hovered panel.
             self.drag_overlay(ui, &leaves);
         }));
@@ -629,11 +628,14 @@ impl App {
         }
         // The strip is the canvas itself: the panels' cards under it are what parts them.
         let mut ui = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(vec2(6.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        let lean = self.lean();
         // Menu and sidebar toggle live in the sidebar header while it is shown.
         if !self.sidebar {
-            let r = glyph_button(&mut ui, Glyph::Menu, "", true, &pal);
-            if cmd_tip(r, None, Cmd::MainMenu, &self.keymap, &pal).clicked() {
-                self.popup = if matches!(self.popup, Popup::MainMenu) { Popup::None } else { Popup::MainMenu };
+            if !lean {
+                let r = glyph_button(&mut ui, Glyph::Menu, "", true, &pal);
+                if cmd_tip(r, None, Cmd::MainMenu, &self.keymap, &pal).clicked() {
+                    self.popup = if matches!(self.popup, Popup::MainMenu) { Popup::None } else { Popup::MainMenu };
+                }
             }
             let (r, resp) = ui.allocate_exact_size(vec2(28.0, 26.0), Sense::click());
             let t = crate::kit::ease_to(&ui, Id::unique("show sidebar hot"), resp.hovered());
@@ -647,11 +649,25 @@ impl App {
             }
         }
         ui.add_space(6.0);
+        // Window buttons (3 × 40), a gap, the tab-list chevron (26) and the spacing between
+        // those five items, plus a small margin before the last tab strip. With the window
+        // buttons off (a tiling window manager has its own keys for them), the chevron alone.
+        let buttons = self.cfg.window_buttons;
+        let gap = ui.spacing().item_spacing.x;
+        let right_reserved = if buttons { 3.0 * 40.0 + 4.0 + 3.0 * gap } else { 0.0 } + if lean { 6.0 } else { 26.0 + gap + 6.0 };
+        if lean {
+            // One folder, no tabs: the window says what it is for, or what it shows.
+            let text = match &self.picker {
+                Some(p) => p.title(),
+                None => self.panels.get(&self.active).map(|p| p.tab().title()).unwrap_or_default(),
+            };
+            let x = ui.cursor().min.x;
+            let g = listing::elided(&ui, &text, crate::theme::semibold(12.5), rect.right() - right_reserved - x - 8.0, pal.text);
+            ui.painter().galley(pos2(x, rect.center().y - g.size().y / 2.0), g, pal.text);
+            self.title_tab_panels = vec![self.tree.first_leaf()];
+        }
         // Every panel touching the top edge draws its tab strip here, above its own column
         // (left/right splits get one strip each); the window buttons stay at the far right.
-        // Window buttons (3 × 40), a gap, the tab-list chevron (26) and the spacing between
-        // those five items, plus a small margin before the last tab strip.
-        let right_reserved = 3.0 * 40.0 + 4.0 + 26.0 + 4.0 * ui.spacing().item_spacing.x + 6.0;
         let mut tops: Vec<(u64, Rect)> = {
             let mut leaves = vec![];
             self.tree.leaves(&mut leaves);
@@ -663,7 +679,11 @@ impl App {
         if tops.is_empty() {
             tops.push((self.tree.first_leaf(), rect));
         }
-        self.title_tab_panels = tops.iter().map(|t| t.0).collect();
+        if lean {
+            tops.clear();
+        } else {
+            self.title_tab_panels = tops.iter().map(|t| t.0).collect();
+        }
         let strips_left = ui.cursor().min.x;
         let n_tops = tops.len();
         for (i, (pid, pr)) in tops.into_iter().enumerate() {
@@ -689,7 +709,7 @@ impl App {
         ui.allocate_space(vec2((rect.right() - right_reserved - ui.cursor().min.x).max(0.0), 1.0));
         // Tab search chevron + window buttons on the right.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            for (kind, tip) in [(2, "Close"), (1, "Maximize"), (0, "Minimize")] {
+            for (kind, tip) in [(2, "Close"), (1, "Maximize"), (0, "Minimize")].into_iter().filter(|_| buttons) {
                 let (r, resp) = ui.allocate_exact_size(vec2(40.0, TITLE_H), Sense::click());
                 note_control(ui, r, "window button");
                 let hovered = resp.hovered();
@@ -732,7 +752,12 @@ impl App {
                     }
                 }
             }
-            ui.add_space(4.0);
+            if lean {
+                return;
+            }
+            if buttons {
+                ui.add_space(4.0);
+            }
             let (r, resp) = ui.allocate_exact_size(vec2(26.0, 24.0), Sense::click());
             note_control(ui, r, "tab list");
             let t = crate::kit::ease_to(ui, Id::unique("tab list hot"), resp.hovered());
@@ -1046,12 +1071,19 @@ impl App {
         let show_header = room >= HEADER_H;
         let show_footer = room >= HEADER_H + FOOTER_H;
         let header = Rect::from_min_max(pos2(rect.left(), y), pos2(rect.right(), y + if show_header { HEADER_H } else { 0.0 }));
+        if pal.oled() {
+            // The path bar and the strip of tabs over it, in the bars' own colour.
+            ui.painter().rect_filled(Rect::from_min_max(rect.min, header.max), CornerRadius { sw: 0, se: 0, ..corners }, pal.bar);
+        }
         if show_header {
             self.header_ui(ui, id, header);
             y += HEADER_H;
         }
         let footer = Rect::from_min_max(pos2(rect.left(), rect.bottom() - if show_footer { FOOTER_H } else { 0.0 }), rect.max);
-        let body = Rect::from_min_max(pos2(rect.left(), y), pos2(rect.right(), footer.top()));
+        let whole = Rect::from_min_max(pos2(rect.left(), y), pos2(rect.right(), footer.top()));
+        // The panel's terminal has the foot of it, the files (and their preview) the rest.
+        let term = crate::terminal::part(self, ui.ctx(), id, whole);
+        let body = Rect::from_min_max(whole.min, pos2(whole.right(), term.top()));
         ui.painter().line_segment([body.left_top(), body.right_top()], Stroke::new(1.0, pal.hairline));
         // Inspector split.
         // The inspector slides open and closed: its share of the body animates.
@@ -1234,7 +1266,12 @@ impl App {
                 crate::kit::card_edge(ui.painter(), well, wr, 0.0, &pal);
             }
         }
+        let ends = self.goal_rects.get(&id).map_or(whole.size(), |g| whole.size() + g.size() - rect.size());
+        crate::terminal::pane(self, ui, id, whole, term, ends, show_footer);
         if show_footer {
+            if pal.oled() {
+                ui.painter().rect_filled(footer, CornerRadius { nw: 0, ne: 0, ..corners }, pal.bar);
+            }
             self.footer_ui(ui, id, footer);
         }
         // Inactive panels are dimmed.
@@ -1255,7 +1292,8 @@ impl App {
         // with what belongs to the folder (its saved view, its bookmark), and the filter.
         // The menu keeps its place at the right end whatever the width; everything else
         // gives way before it (a narrow split ran its buttons into the next panel).
-        let menu_r = Rect::from_center_size(pos2(rect.right() - 6.0 - ITEM.x / 2.0, rect.center().y), ITEM);
+        let lean = self.lean();
+        let menu_r = Rect::from_center_size(pos2(rect.right() - 6.0 - if lean { -ITEM.x / 2.0 - 4.0 } else { ITEM.x / 2.0 }, rect.center().y), ITEM);
         let left = Rect::from_min_max(pos2(rect.left() + 6.0, rect.top()), pos2((menu_r.left() - 4.0).max(rect.left() + 6.0), rect.bottom()));
         let outer_clip = rect.intersect(ui.clip_rect());
         let mut child = ui.new_child(UiBuilder::new().max_rect(left).layout(egui::Layout::left_to_right(egui::Align::Center)));
@@ -1322,7 +1360,7 @@ impl App {
             crate::kit::well(ui.painter(), cap, crate::theme::corner(crate::theme::R_MD), &pal);
             // The folder's own two, inside the path at its end, when there is room for
             // them and a few segments.
-            let own = path_w >= 2.0 * ITEM.x + 2.0 * INSET + 96.0;
+            let own = !lean && path_w >= 2.0 * ITEM.x + 2.0 * INSET + 96.0;
             let inner = cap.shrink(INSET);
             let crumbs_rect = Rect::from_min_max(inner.min, pos2(if own { inner.right() - 2.0 * ITEM.x - 2.0 } else { inner.right() }, inner.bottom()));
             let smart = self.panels[&id].tab().smart.as_ref().map(|s| s.name.clone());
@@ -1352,6 +1390,13 @@ impl App {
             self.filter_field(ui, id, fr);
         }
         ui.set_clip_rect(outer_clip);
+        if let Some(c) = cmd {
+            self.actions.push(Action::FocusPanel(id));
+            self.actions.push(Action::Cmd(c));
+        }
+        if lean {
+            return;
+        }
         let open = matches!(self.popup, Popup::PanelMenu { panel, .. } if panel == id);
         let resp = crate::kit::chrome_item_at(ui, menu_r, Id::new(("panel menu", id)), crate::theme::corner(crate::theme::R_SM), "panel menu", "Panel menu", true, open, &pal, |p, r, c| {
             for dy in [-4.5, 0.0, 4.5] {
@@ -1361,10 +1406,6 @@ impl App {
         if resp.clicked() {
             self.actions.push(Action::FocusPanel(id));
             self.popup = Popup::panel_menu(id, menu_r.left_bottom());
-        }
-        if let Some(c) = cmd {
-            self.actions.push(Action::FocusPanel(id));
-            self.actions.push(Action::Cmd(c));
         }
     }
 
@@ -1723,6 +1764,7 @@ impl App {
     fn footer_ui(&mut self, ui: &mut Ui, id: u64, rect: Rect) {
         let pal = self.pal;
         ui.painter().line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, pal.hairline));
+        let rect = if self.lean() { rect } else { self.terminal_button(ui, id, rect) };
         // The GitHub page has no files to filter or count: only when its answers are from.
         if self.panels.get(&id).is_some_and(|p| tab::is_github(&p.tab().path)) {
             let s = self.github.status_line();
@@ -1922,6 +1964,33 @@ impl App {
             self.actions.push(Action::FocusPanel(id));
             self.actions.push(Action::Cmd(Cmd::GitBranches));
         }
+    }
+
+    /// The terminal's button at the right end of a panel's status bar: a click opens one
+    /// under this panel's files or closes it, a right click offers the shells. Returns the
+    /// bar without it.
+    fn terminal_button(&mut self, ui: &mut Ui, id: u64, rect: Rect) -> Rect {
+        let pal = self.pal;
+        if rect.width() < 60.0 {
+            return rect;
+        }
+        let open = self.panels.get(&id).is_some_and(|p| !p.term.shells.is_empty());
+        let r = Rect::from_center_size(pos2(rect.right() - 20.0, rect.center().y), vec2(24.0, crate::kit::CHIP_H.min(rect.height() - 2.0)));
+        let resp = ui.interact(r, Id::new(("terminal button", id)), Sense::click());
+        note_control(ui, r, "terminal button");
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, "Terminal"));
+        crate::kit::chip_face(ui.painter(), r, resp.hovered(), open, None, self.cfg.round_corners, &pal);
+        let ink = if open { crate::kit::on_lift(&pal) } else if resp.hovered() { pal.text } else { pal.text_dim };
+        crate::theme::paint_symbol(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(14.0)), "square-terminal", ink);
+        let resp = cmd_tip(resp, Some(if open { "Close this panel's terminal".into() } else { "Open a terminal here".into() }), Cmd::TerminalPanel, &self.keymap, &pal);
+        if resp.clicked() {
+            self.actions.push(Action::Run(Box::new(move |app: &mut App| crate::terminal::press(app, id))));
+        } else if resp.secondary_clicked() {
+            self.actions.push(Action::FocusPanel(id));
+            // After this frame, whose press (of a quick tap) would close it as one outside.
+            self.actions.push(Action::Open(Popup::TerminalMenu { panel: id, anchor: r }));
+        }
+        Rect::from_min_max(rect.min, pos2(r.left() - 2.0, rect.bottom()))
     }
 
     fn drag_overlay(&mut self, ui: &mut Ui, leaves: &[(u64, Rect)]) {

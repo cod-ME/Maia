@@ -63,3 +63,10 @@
 !/docs/
 /docs/**
 !/docs/maia.webp
+# What this fork adds, and its pictures.
+!/docs/FEATURES.md
+!/docs/terminals.webp
+!/docs/pitch-black.webp
+!/docs/dialog.webp
+!/docs/shortcuts.webp
+!/docs/cheatsheet.webp

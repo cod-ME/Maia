@@ -130,11 +130,14 @@ pub enum ThemeName {
     PencilLight,
     HighContrastDark,
     HighContrastLight,
+    /// Black pixels for OLED screens, everything else a trace of the accent.
+    PitchBlack,
 }
 
 impl ThemeName {
-    pub const ALL: [ThemeName; 122] = [
+    pub const ALL: [ThemeName; 123] = [
         ThemeName::Midnight,
+        ThemeName::PitchBlack,
         ThemeName::Graphite,
         ThemeName::Lagoon,
         ThemeName::Navy,
@@ -381,6 +384,7 @@ impl ThemeName {
             ThemeName::PencilLight => "Pencil Light",
             ThemeName::HighContrastDark => "High Contrast Dark",
             ThemeName::HighContrastLight => "High Contrast Light",
+            ThemeName::PitchBlack => "Pitch Black",
         }
     }
     /// A line about the theme, under its name in the theme picker.
@@ -508,6 +512,7 @@ impl ThemeName {
             ThemeName::PencilLight => "Pencil on paper",
             ThemeName::HighContrastDark => "White on black, yellow selection",
             ThemeName::HighContrastLight => "Black on white, blue selection",
+            ThemeName::PitchBlack => "True black, for OLED screens",
         }
     }
     pub fn is_light(self) -> bool {
@@ -547,7 +552,7 @@ impl Syntax {
     pub fn of(t: ThemeName) -> Syntax {
         let c = Color32::from_rgb;
         let (keyword, kind, string, comment, number, function, property, meta) = match t {
-            ThemeName::Midnight => (c(0x5f, 0xb3, 0xe8), c(0x4f, 0xd1, 0xc5), c(0x9f, 0xd3, 0x8a), c(0x6f, 0x73, 0x7a), c(0xf2, 0xa6, 0x6c), c(0xe8, 0xd3, 0x8a), c(0xec, 0x9a, 0x9a), c(0xc3, 0x9a, 0xe8)),
+            ThemeName::Midnight | ThemeName::PitchBlack => (c(0x5f, 0xb3, 0xe8), c(0x4f, 0xd1, 0xc5), c(0x9f, 0xd3, 0x8a), c(0x6f, 0x73, 0x7a), c(0xf2, 0xa6, 0x6c), c(0xe8, 0xd3, 0x8a), c(0xec, 0x9a, 0x9a), c(0xc3, 0x9a, 0xe8)),
             ThemeName::Graphite => (c(0xf0, 0xa0, 0x40), c(0xe2, 0xc5, 0x8a), c(0xa9, 0xc9, 0x7c), c(0x7a, 0x7a, 0x7e), c(0xc7, 0x9b, 0xec), c(0x7f, 0xb7, 0xe6), c(0xe8, 0xa0, 0xa0), c(0x8f, 0xd3, 0xc6)),
             ThemeName::Lagoon => (c(0x3e, 0xd0, 0xc8), c(0x8c, 0xc8, 0xff), c(0xc3, 0xe8, 0x8d), c(0x6a, 0x82, 0x85), c(0xf7, 0xb4, 0x6b), c(0xff, 0xd5, 0x80), c(0xff, 0x9e, 0x9e), c(0xc3, 0xa6, 0xff)),
             ThemeName::Navy => (c(0x7a, 0xa2, 0xff), c(0x64, 0xd2, 0xff), c(0xa6, 0xda, 0x95), c(0x6a, 0x75, 0x96), c(0xf5, 0xa9, 0x7f), c(0xff, 0xd5, 0x8a), c(0xff, 0x9e, 0xa8), c(0xc8, 0xa6, 0xff)),
@@ -724,9 +729,18 @@ pub struct Palette {
     pub warn: Color32,
     /// A high-contrast theme: the keyboard's cursor gets a thicker ring.
     pub strong: bool,
+    /// What the path bar, the status bar and a terminal's header stand on: the list's own
+    /// colour, but on Pitch Black, where it is the accent nearly gone to black.
+    pub bar: Color32,
 }
 
 impl Palette {
+    /// The pitch-black theme: bars in a trace of the accent, stripes and rules made to be
+    /// seen on pixels that are off.
+    pub fn oled(&self) -> bool {
+        self.bar != self.panel
+    }
+
     /// Text on the accent (a dialog's main button): white on a deep accent, near black on
     /// a light one, where white all but disappears.
     pub fn on_accent(&self) -> Color32 {
@@ -860,7 +874,70 @@ pub fn gutter(width: f32) -> f32 {
 }
 
 pub fn palette(t: ThemeName) -> Palette {
+    palette_with(t, None)
+}
+
+/// WCAG's relative luminance, 0 for black to 1 for white.
+pub fn luminance(c: Color32) -> f32 {
+    let lin = |c: u8| {
+        let c = c as f32 / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+fn contrast(a: Color32, b: Color32) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// Another accent put into a theme. Its selection and cursor row follow when they were
+/// tints of the old accent (a theme with a grey selection keeps it): the same depth in the
+/// new hue, taken towards the list's colour until the text on it reads.
+fn retint(p: &mut Palette, accent: Color32) {
+    use egui::ecolor::Hsva;
+    let (old, new) = (Hsva::from(p.accent), Hsva::from(accent));
+    let follow = |c: Color32| {
+        let mut h = Hsva::from(c);
+        let apart = (h.h - old.h).abs();
+        if h.s < 0.15 || old.s < 0.05 || apart.min(1.0 - apart) > 0.14 {
+            return c;
+        }
+        h.h = new.h;
+        h.s = (h.s * new.s / old.s).clamp(0.0, 1.0);
+        Color32::from(h)
+    };
+    (p.selected, p.cursor) = (follow(p.selected), follow(p.cursor));
+    p.accent = accent;
+    for _ in 0..12 {
+        if contrast(p.on_sel(), p.selected) >= 4.6 {
+            break;
+        }
+        p.selected = p.selected.lerp_to_gamma(p.panel, 0.12);
+    }
+}
+
+/// Pitch Black's colours, all from its accent: the list, the canvas and the previews are
+/// black (a pixel that is off), the sidebar and the bars the accent nearly gone to black,
+/// popups a step above them, so they part from the list without a border's help.
+fn pitch_black(p: &mut Palette) {
+    let a = p.accent;
+    let trace = |t: f32| Color32::BLACK.lerp_to_gamma(a, t);
+    p.sidebar = trace(0.10);
+    p.raised = over(Color32::from_white_alpha(9), trace(0.07));
+    p.hover = over(Color32::from_white_alpha(14), trace(0.12));
+    p.border = trace(0.20).lerp_to_gamma(Color32::from_gray(0x5a), 0.45);
+}
+
+/// A theme's colours, with `accent` in place of its own when one was chosen for it.
+pub fn palette_with(t: ThemeName, accent: Option<Color32>) -> Palette {
     let mut p = base_palette(t);
+    if let Some(a) = accent.filter(|a| *a != p.accent) {
+        retint(&mut p, a);
+    }
+    if t == ThemeName::PitchBlack {
+        pitch_black(&mut p);
+    }
     let mix = |a: Color32, b: Color32, t: f32| Color32::from_rgb((a.r() as f32 + (b.r() as f32 - a.r() as f32) * t) as u8, (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t) as u8, (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t) as u8);
     // The canvas is a step below the darkest card (the list, the sidebar or the previews'
     // well): darker on a dark theme, greyer on a light one, where a darker card would
@@ -887,6 +964,16 @@ pub fn palette(t: ThemeName) -> Palette {
     }
     p.row_hover = mix(p.panel, p.selected, if p.dark { 0.35 } else { 0.22 });
     p.warn = crate::gitstatus::AMBER;
+    p.bar = p.panel;
+    if t == ThemeName::PitchBlack {
+        p.bar = p.sidebar;
+        p.chrome = p.sidebar;
+        p.canvas = Color32::BLACK;
+        // One row in two, a step off black that such a screen still tells from it.
+        p.alt = Color32::from_rgb(0x10, 0x10, 0x12);
+        // Rules and rims firm enough to see where both sides are black.
+        p.hairline = over(p.accent.gamma_multiply(0.10), p.text.gamma_multiply(0.17));
+    }
     // The high-contrast pair sets every field itself: nothing mixed, nothing faint.
     match t {
         ThemeName::HighContrastDark | ThemeName::HighContrastLight => {
@@ -913,6 +1000,9 @@ pub fn palette(t: ThemeName) -> Palette {
             p.warn = Color32::from_rgb(0x6b, 0x40, 0x00);
         }
         _ => {}
+    }
+    if p.strong {
+        p.bar = p.panel;
     }
     p.syntax = Syntax::of(t);
     p
@@ -946,6 +1036,35 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
+        },
+        ThemeName::PitchBlack => Palette {
+            dark: true,
+            bg: c(0x00, 0x00, 0x00),
+            panel: c(0x00, 0x00, 0x00),
+            // The sidebar, popups, hovers and borders are worked out from the accent
+            // (`pitch_black`).
+            sidebar: z,
+            raised: z,
+            hover: z,
+            selected: c(0x12, 0x5a, 0x78),
+            cursor: c(0x17, 0x74, 0x9b),
+            accent: c(0x2b, 0xa8, 0xe0),
+            text: c(0xe6, 0xe8, 0xea),
+            text_dim: c(0x92, 0x97, 0x9d),
+            border: z,
+            danger: c(0xff, 0x6b, 0x6b),
+            chrome: z,
+            canvas: z,
+            hairline: z,
+            lit: z,
+            glow: z,
+            alt: z,
+            row_hover: z,
+            syntax: Syntax::classic(true),
+            warn: z,
+            strong: false,
+            bar: z,
         },
         ThemeName::Graphite => Palette {
             dark: true,
@@ -971,6 +1090,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Lagoon => Palette {
             dark: true,
@@ -996,6 +1116,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Navy => Palette {
             dark: true,
@@ -1021,6 +1142,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Paper => Palette {
             dark: false,
@@ -1046,6 +1168,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Linen => Palette {
             dark: false,
@@ -1071,6 +1194,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Mocha => Palette {
             dark: true,
@@ -1096,6 +1220,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::TokyoNight => Palette {
             dark: true,
@@ -1121,6 +1246,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Gruvbox => Palette {
             dark: true,
@@ -1146,6 +1272,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Latte => Palette {
             dark: false,
@@ -1171,6 +1298,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Dracula => Palette {
             dark: true,
@@ -1196,6 +1324,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Nord => Palette {
             dark: true,
@@ -1221,6 +1350,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::OneDark => Palette {
             dark: true,
@@ -1246,6 +1376,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::SolarizedLight => Palette {
             dark: false,
@@ -1271,6 +1402,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::RosePineDawn => Palette {
             dark: false,
@@ -1296,6 +1428,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Everforest => Palette {
             dark: true,
@@ -1321,6 +1454,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Kanagawa => Palette {
             dark: true,
@@ -1346,6 +1480,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::GruvboxLight => Palette {
             dark: false,
@@ -1371,6 +1506,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::AyuLight => Palette {
             dark: false,
@@ -1396,6 +1532,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::RosePine => Palette {
             dark: true,
@@ -1421,6 +1558,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::SolarizedDark => Palette {
             dark: true,
@@ -1446,6 +1584,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::NightOwl => Palette {
             dark: true,
@@ -1471,6 +1610,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::EverforestLight => Palette {
             dark: false,
@@ -1496,6 +1636,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::TokyoNightDay => Palette {
             dark: false,
@@ -1521,6 +1662,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::KanagawaLotus => Palette {
             dark: false,
@@ -1546,6 +1688,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::CatppuccinFrappe => Palette {
             dark: true,
@@ -1571,6 +1714,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::CatppuccinMacchiato => Palette {
             dark: true,
@@ -1596,6 +1740,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Monokai => Palette {
             dark: true,
@@ -1621,6 +1766,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Palenight => Palette {
             dark: true,
@@ -1646,6 +1792,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::AyuDark => Palette {
             dark: true,
@@ -1671,6 +1818,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::AyuMirage => Palette {
             dark: true,
@@ -1696,6 +1844,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::RosePineMoon => Palette {
             dark: true,
@@ -1721,6 +1870,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::TokyoNightStorm => Palette {
             dark: true,
@@ -1746,6 +1896,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::KanagawaDragon => Palette {
             dark: true,
@@ -1771,6 +1922,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Nightfox => Palette {
             dark: true,
@@ -1796,6 +1948,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::FlexokiDark => Palette {
             dark: true,
@@ -1821,6 +1974,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::OneLight => Palette {
             dark: false,
@@ -1846,6 +2000,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::LightOwl => Palette {
             dark: false,
@@ -1871,6 +2026,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Dayfox => Palette {
             dark: false,
@@ -1896,6 +2052,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::FlexokiLight => Palette {
             dark: false,
@@ -1921,6 +2078,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::GitHubDark => Palette {
             dark: true,
@@ -1946,6 +2104,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::GitHubDimmed => Palette {
             dark: true,
@@ -1971,6 +2130,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Zenburn => Palette {
             dark: true,
@@ -1996,6 +2156,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::TomorrowNight => Palette {
             dark: true,
@@ -2021,6 +2182,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::OceanicNext => Palette {
             dark: true,
@@ -2046,6 +2208,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Horizon => Palette {
             dark: true,
@@ -2071,6 +2234,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Cobalt2 => Palette {
             dark: true,
@@ -2096,6 +2260,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Synthwave => Palette {
             dark: true,
@@ -2121,6 +2286,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Moonlight => Palette {
             dark: true,
@@ -2146,6 +2312,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Poimandres => Palette {
             dark: true,
@@ -2171,6 +2338,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Oxocarbon => Palette {
             dark: true,
@@ -2196,6 +2364,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::ModusVivendi => Palette {
             dark: true,
@@ -2221,6 +2390,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Iceberg => Palette {
             dark: true,
@@ -2246,6 +2416,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::GitHubLight => Palette {
             dark: false,
@@ -2271,6 +2442,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Tomorrow => Palette {
             dark: false,
@@ -2296,6 +2468,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::IcebergLight => Palette {
             dark: false,
@@ -2321,6 +2494,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::ModusOperandi => Palette {
             dark: false,
@@ -2346,6 +2520,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::SelenizedLight => Palette {
             dark: false,
@@ -2371,6 +2546,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::QuietLight => Palette {
             dark: false,
@@ -2396,6 +2572,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::PaperColor => Palette {
             dark: false,
@@ -2421,6 +2598,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::DarkModern => Palette {
             dark: true,
@@ -2446,6 +2624,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Darcula => Palette {
             dark: true,
@@ -2471,6 +2650,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::XcodeDark => Palette {
             dark: true,
@@ -2496,6 +2676,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::MaterialDarker => Palette {
             dark: true,
@@ -2521,6 +2702,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::DoomOne => Palette {
             dark: true,
@@ -2546,6 +2728,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Sonokai => Palette {
             dark: true,
@@ -2571,6 +2754,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::GruvboxMaterial => Palette {
             dark: true,
@@ -2596,6 +2780,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Vesper => Palette {
             dark: true,
@@ -2621,6 +2806,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Andromeda => Palette {
             dark: true,
@@ -2646,6 +2832,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::ShadesOfPurple => Palette {
             dark: true,
@@ -2671,6 +2858,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Carbonfox => Palette {
             dark: true,
@@ -2696,6 +2884,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Duskfox => Palette {
             dark: true,
@@ -2721,6 +2910,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::VitesseDark => Palette {
             dark: true,
@@ -2746,6 +2936,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::LightModern => Palette {
             dark: false,
@@ -2771,6 +2962,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::IntelliJLight => Palette {
             dark: false,
@@ -2796,6 +2988,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::XcodeLight => Palette {
             dark: false,
@@ -2821,6 +3014,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         // Its darkest text, and its comment grey a shade deeper for dim text, to read on its base.
         ThemeName::Dawnfox => Palette {
@@ -2847,6 +3041,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::VitesseLight => Palette {
             dark: false,
@@ -2872,6 +3067,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::GruvboxMaterialLight => Palette {
             dark: false,
@@ -2897,6 +3093,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Alabaster => Palette {
             dark: false,
@@ -2922,6 +3119,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::MonokaiPro => Palette {
             dark: true,
@@ -2947,6 +3145,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Everblush => Palette {
             dark: true,
@@ -2972,6 +3171,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Jellybeans => Palette {
             dark: true,
@@ -2997,6 +3197,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Srcery => Palette {
             dark: true,
@@ -3022,6 +3223,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Terafox => Palette {
             dark: true,
@@ -3047,6 +3249,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::EdgeDark => Palette {
             dark: true,
@@ -3072,6 +3275,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Eighties => Palette {
             dark: true,
@@ -3097,6 +3301,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Panda => Palette {
             dark: true,
@@ -3122,6 +3327,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Cyberdream => Palette {
             dark: true,
@@ -3147,6 +3353,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Mariana => Palette {
             dark: true,
@@ -3172,6 +3379,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Embark => Palette {
             dark: true,
@@ -3197,6 +3405,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::SpacemacsDark => Palette {
             dark: true,
@@ -3222,6 +3431,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::MelangeDark => Palette {
             dark: true,
@@ -3247,6 +3457,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::EdgeLight => Palette {
             dark: false,
@@ -3272,6 +3483,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::MonokaiProLight => Palette {
             dark: false,
@@ -3297,6 +3509,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Alucard => Palette {
             dark: false,
@@ -3322,6 +3535,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Zenbones => Palette {
             dark: false,
@@ -3347,6 +3561,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::SpacemacsLight => Palette {
             dark: false,
@@ -3372,6 +3587,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Leuven => Palette {
             dark: false,
@@ -3397,6 +3613,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::DoomOneLight => Palette {
             dark: false,
@@ -3422,6 +3639,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::TokyoNightMoon => Palette {
             dark: true,
@@ -3447,6 +3665,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Nordfox => Palette {
             dark: true,
@@ -3472,6 +3691,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::SelenizedDark => Palette {
             dark: true,
@@ -3497,6 +3717,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Vague => Palette {
             dark: true,
@@ -3522,6 +3743,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Moonfly => Palette {
             dark: true,
@@ -3547,6 +3769,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::MaterialOcean => Palette {
             dark: true,
@@ -3572,6 +3795,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Oldworld => Palette {
             dark: true,
@@ -3597,6 +3821,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::ChallengerDeep => Palette {
             dark: true,
@@ -3622,6 +3847,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Noctis => Palette {
             dark: true,
@@ -3647,6 +3873,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::AuraDark => Palette {
             dark: true,
@@ -3672,6 +3899,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Houston => Palette {
             dark: true,
@@ -3697,6 +3925,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::Lackluster => Palette {
             dark: true,
@@ -3722,6 +3951,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::FleetDark => Palette {
             dark: true,
@@ -3747,6 +3977,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::MelangeLight => Palette {
             dark: false,
@@ -3772,6 +4003,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::BlulocoLight => Palette {
             dark: false,
@@ -3797,6 +4029,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::NoctisLux => Palette {
             dark: false,
@@ -3822,6 +4055,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::MinLight => Palette {
             dark: false,
@@ -3847,6 +4081,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::MaterialLighter => Palette {
             dark: false,
@@ -3872,6 +4107,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::HorizonLight => Palette {
             dark: false,
@@ -3897,6 +4133,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
         ThemeName::HighContrastDark => Palette {
             dark: true,
@@ -3922,6 +4159,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(true),
             warn: z,
             strong: true,
+            bar: z,
         },
         ThemeName::HighContrastLight => Palette {
             dark: false,
@@ -3947,6 +4185,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: true,
+            bar: z,
         },
         ThemeName::PencilLight => Palette {
             dark: false,
@@ -3972,6 +4211,7 @@ fn base_palette(t: ThemeName) -> Palette {
             syntax: Syntax::classic(false),
             warn: z,
             strong: false,
+            bar: z,
         },
     }
 }

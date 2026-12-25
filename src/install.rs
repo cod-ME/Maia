@@ -94,7 +94,7 @@ pub fn install() -> Result<String, String> {
     place_icon(&hicolor()).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(desktop_path().parent().unwrap()).map_err(|e| e.to_string())?;
     let desktop = format!(
-        "[Desktop Entry]\nType=Application\nName=Maia\nGenericName=File Manager\nComment=Fast, keyboard-first file manager\nExec={} %U\nIcon=io.github.yappologistic.Maia\nTerminal=false\nCategories=System;FileTools;FileManager;\nMimeType=inode/directory;\nKeywords=files;folders;explorer;browser;\nStartupWMClass=io.github.yappologistic.Maia\nActions=new-window;\n\n[Desktop Action new-window]\nName=New Window\nExec={} --window \"{}\"\n",
+        "[Desktop Entry]\nType=Application\nName=Maia\nGenericName=File Manager\nComment=Fast, keyboard-first file manager\nExec={} --from-app %U\nIcon=io.github.yappologistic.Maia\nTerminal=false\nCategories=System;FileTools;FileManager;\nMimeType=inode/directory;\nKeywords=files;folders;explorer;browser;\nStartupWMClass=io.github.yappologistic.Maia\nActions=new-window;\n\n[Desktop Action new-window]\nName=New Window\nExec={} --window \"{}\"\n",
         bin.display(),
         bin.display(),
         crate::fsx::home().display()
@@ -151,8 +151,22 @@ pub fn set_default() -> Result<String, String> {
     crate::mime::set_default(DESKTOP_ID, "inode/directory")?;
     // "Show in folder" from browsers and other apps comes here too.
     #[cfg(not(test))]
-    let _ = crate::fm1::set_service(true, &crate::fm1::exe());
+    {
+        let _ = crate::fm1::set_service(true, &crate::fm1::exe());
+        // And so do their Open and Save dialogs, where the portal can bring them here.
+        if let (false, None) = crate::portal::state() {
+            if crate::portal::set(true).is_ok() {
+                let _ = std::fs::write(dialogs_mark(), "");
+            }
+        }
+    }
     Ok("Maia is now the default file manager".into())
+}
+
+/// There when becoming the default file manager also turned on the Open and Save dialog:
+/// it then goes when that does. Turned on by itself, it stays.
+fn dialogs_mark() -> PathBuf {
+    crate::config::data_dir().join("dialogs-with-default")
 }
 
 /// Give folders back to the file manager used before Maia, else to another one that
@@ -165,6 +179,9 @@ pub fn unset_default() -> Result<String, String> {
             crate::mime::set_default(&id, "inode/directory")?;
             #[cfg(not(test))]
             let _ = crate::fm1::set_service(false, &crate::fm1::exe());
+            if !cfg!(test) && std::fs::remove_file(dialogs_mark()).is_ok() {
+                let _ = crate::portal::set(false);
+            }
             let name = crate::mime::apps().by_id(&id).map(|a| a.name.clone()).unwrap_or(id);
             Ok(format!("{name} opens folders again"))
         }

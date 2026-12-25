@@ -27,6 +27,9 @@ pub struct Options {
     /// A picker window: the app's request it answers (no single-instance socket, no
     /// "Show in folder" name; those are the main window's).
     pub picker: Option<Box<crate::picker::Picker>>,
+    /// A small window another app asked for, with these selected (`App::lean`). Neither is
+    /// it the main window.
+    pub simple: Option<Vec<PathBuf>>,
 }
 
 enum UserEvent {
@@ -348,8 +351,12 @@ impl ApplicationHandler<UserEvent> for Runner {
             });
         }
         let mut app = App::new(&self.ctx, self.paths.take().unwrap_or_default());
-        if let Some(p) = self.opts.picker.take() {
-            app.picker = Some(p);
+        app.picker = self.opts.picker.take();
+        if let Some(items) = self.opts.simple.take() {
+            app.simple = true;
+            app.show_selected(items);
+        }
+        if app.lean() {
             self.app = Some(app);
             gl.window.request_redraw();
             self.gl = Some(gl);

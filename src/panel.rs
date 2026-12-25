@@ -25,6 +25,8 @@ pub struct Panel {
     /// Where the status bar's branch chip was drawn last frame (the branch menu opens
     /// above it).
     pub branch_chip: Option<Rect>,
+    /// The terminal between the files and the status bar (no shells: closed).
+    pub term: crate::terminal::Pane,
 }
 
 impl Panel {
@@ -42,6 +44,7 @@ impl Panel {
             inspector_rect: None,
             line_hint: None,
             branch_chip: None,
+            term: crate::terminal::Pane::new(0.0),
         }
     }
     /// Pinned tabs first, each side in its own order, the active tab still active.
@@ -71,6 +74,7 @@ impl Panel {
                 .collect(),
             active: self.active,
             inspector: self.inspector.is_some(),
+            terminal: !self.term.shells.is_empty(),
         }
     }
     pub fn path(&self) -> PathBuf {

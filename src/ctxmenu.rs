@@ -277,6 +277,7 @@ pub fn build(app: &mut App, panel: u64, pos: Pos2, background: bool) -> Popup {
         items.push(Item::labeled(Cmd::Activate, "Open"));
         items.push(Item::cmd(Cmd::CopyTo));
         items.push(Item::cmd(Cmd::ExtractHere));
+        items.push(Item::cmd(Cmd::ExtractTo));
     } else if computer {
         let drives: Vec<crate::drives::Drive> = ents.iter().filter_map(|e| app.drive_at(&e.0)).collect();
         let mounted: Vec<&PathBuf> = ents.iter().filter(|e| tab::drive_dev(&e.0).is_none()).map(|e| &e.0).collect();
@@ -423,6 +424,7 @@ pub fn build(app: &mut App, panel: u64, pos: Pos2, background: bool) -> Popup {
         // Shown without bsdtar too: chosen, they say what to install.
         if ents.iter().any(|e| !e.1 && crate::archive::is_archive(&e.0.to_string_lossy())) {
             items.push(Item::cmd(Cmd::ExtractHere));
+            items.push(Item::cmd(Cmd::ExtractTo));
         }
         items.push(Item::sub("compress", "Compress", vec![Item::labeled(Cmd::CompressZip, "Zip (.zip)"), Item::labeled(Cmd::CompressTarGz, "Tar.gz (.tar.gz)"), Item::labeled(Cmd::CompressTarXz, "Tar.xz (.tar.xz)"), Item::labeled(Cmd::Compress7z, "7-Zip (.7z)"), Item::labeled(Cmd::CompressLocked, "With a password…")]));
         if !in_trash && t.archive.is_none() && crate::musictags::applies(&ents.iter().map(|e| (e.3.as_str(), e.1)).collect::<Vec<_>>()) {
@@ -475,8 +477,33 @@ pub fn build(app: &mut App, panel: u64, pos: Pos2, background: bool) -> Popup {
         }
         items.push(Item::cmd(Cmd::Properties));
     }
+    if app.lean() {
+        items = lean_items(items);
+    }
     let targets = ents.into_iter().map(|e| e.0).collect();
     Popup::Ctx(CtxState { sidebar: None, pos, items, query: String::new(), sel: 0, expanded: HashSet::new(), targets, focus: true, reveal: None, bar, bar_at: None })
+}
+
+/// A menu without what a window made for another app doesn't do, or a rule left with
+/// nothing on one side of it.
+fn lean_items(items: Vec<Item>) -> Vec<Item> {
+    let mut out: Vec<Item> = vec![];
+    for mut it in items {
+        if matches!(it.act, Act::Cmd(c) if !crate::commands::lean(c)) {
+            continue;
+        }
+        if !it.children.is_empty() {
+            it.children = lean_items(it.children);
+            if it.children.is_empty() {
+                continue;
+            }
+        }
+        if it.id == "-" && out.last().is_none_or(|l| l.id == "-") {
+            continue;
+        }
+        out.push(it);
+    }
+    out
 }
 
 /// Context menu for a sidebar place (recent, bookmark, drive or standard folder).

@@ -84,6 +84,9 @@ pub struct OptState {
     cursor_end: bool,
     /// Scroll the settings back to the top (another section, another search).
     top: bool,
+    /// The Shortcuts page: a hotkey being pressed, or one another command has.
+    pub capture: Option<Capture>,
+    pub conflict: Option<(Cmd, Binding, Cmd)>,
 }
 
 pub struct PathDropState {
@@ -269,6 +272,8 @@ pub enum Popup {
     /// How to install a helper program a message said is missing.
     Install { tool: &'static str },
     DropMenu { paths: Vec<PathBuf>, dest: PathBuf, pos: Pos2 },
+    /// A status bar's terminal button, right-clicked: the menu stands over it.
+    TerminalMenu { panel: u64, anchor: Rect },
     Connect(ConnectState),
     ArchivePassword(PasswordState),
     /// Compress: the archive's name, format, level, and a password if wanted.
@@ -571,6 +576,7 @@ impl Popup {
             Popup::Notice { .. } => "Notice",
             Popup::Install { .. } => "Install",
             Popup::DropMenu { .. } => "DropMenu",
+            Popup::TerminalMenu { .. } => "TerminalMenu",
         }
     }
     pub fn goto(input: String) -> Popup {
@@ -588,7 +594,7 @@ impl Popup {
         Popup::Palette(PaletteState { query: String::new(), sel: 0, capture: None, conflict: None, focus: true, cat: None, scroll: false, top: true })
     }
     pub fn options() -> Popup {
-        Popup::Options(OptState { query: String::new(), focus: true, sel: 0, scroll_to_sel: false, section: None, keyed: false, search_id: None, cursor_end: false, top: true })
+        Popup::Options(OptState { query: String::new(), focus: true, sel: 0, scroll_to_sel: false, section: None, keyed: false, search_id: None, cursor_end: false, top: true, capture: None, conflict: None })
     }
     /// Options open at `section`.
     pub fn options_at(section: Section) -> Popup {
@@ -677,7 +683,7 @@ impl Popup {
     }
 
     pub fn is_capturing(&self) -> bool {
-        matches!(self, Popup::Palette(p) if p.capture.is_some())
+        matches!(self, Popup::Palette(p) if p.capture.is_some()) || matches!(self, Popup::Options(o) if o.capture.is_some())
     }
 
     pub fn kind_cmd(&self) -> Option<Cmd> {
@@ -1357,7 +1363,11 @@ pub(crate) const MENU_TEXT_X: f32 = 34.0;
 /// A row of a dialog's left column, 30 high: the chosen one's highlight is drawn under
 /// the column, sliding (`kit::chosen`), so it takes no fill of its own.
 fn rail_row(ui: &mut Ui, on: bool, pal: &Palette, paint: impl FnOnce(&Ui, Rect)) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+    rail_row_h(ui, 30.0, on, pal, paint)
+}
+
+fn rail_row_h(ui: &mut Ui, h: f32, on: bool, pal: &Palette, paint: impl FnOnce(&Ui, Rect)) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
     if !on && resp.hovered() {
         ui.painter().rect_filled(r, crate::theme::corner(crate::theme::R_SM), crate::kit::touch(pal));
     }
@@ -1458,6 +1468,7 @@ fn cmd_state(app: &App, c: Cmd) -> Option<bool> {
         Cmd::ToggleRecents => app.cfg.highlight_recents,
         Cmd::ToggleFoldersFirst => app.cfg.folders_first,
         Cmd::ToggleSidebar => app.sidebar,
+        Cmd::Cheatsheet => app.cheatsheet,
         Cmd::ToggleFlatten => t.is_some_and(|t| t.flatten || t.expand_all_on),
         Cmd::ToggleInspector => app.panels.get(&app.active).is_some_and(|p| p.inspector.is_some()),
         Cmd::SortNameAsc => sorted(crate::config::SortKey::Name, false)?,
@@ -1606,6 +1617,7 @@ pub fn draw(app: &mut App, ctx: &egui::Context) {
         Popup::Notice { title, text } => notice(app, ctx, title, text),
         Popup::Install { tool } => install_hint(app, ctx, tool),
         Popup::DropMenu { paths, dest, pos } => drop_menu(app, ctx, paths, dest, *pos),
+        Popup::TerminalMenu { panel, anchor } => terminal_menu(app, ctx, *panel, *anchor),
     };
     if keep && matches!(app.popup, Popup::None) {
         app.popup = popup;
@@ -1873,6 +1885,8 @@ fn goto(app: &mut App, ctx: &egui::Context, st: &mut GoToState) -> bool {
     if k.enter || k.ctrl_enter {
         match &cur {
             Some((p, d)) => go = Some((p.clone(), *d, k.ctrl_enter)),
+            // Ctrl+Enter takes the path as typed, a new folder's too.
+            _ if k.ctrl_enter && is_pathlike(&st.input) && st.dest.as_ref().is_some_and(|d| d.extracts()) => go = Some((fsx::expand_path(st.input.trim_end_matches('/')), true, false)),
             // A destination typed in full is checked when it is used.
             None if st.dest.is_some() => go = Some((fsx::expand_path(&st.input), true, false)),
             None => {
@@ -1924,6 +1938,7 @@ fn goto(app: &mut App, ctx: &egui::Context, st: &mut GoToState) -> bool {
             let er = Rect::from_min_max(pos2(fr.left() + 32.0, fr.top() + 2.0), pos2(fr.right() - 14.0 - count.size().x - 8.0, fr.bottom() - 2.0));
             ui.painter().galley(pos2(fr.right() - 14.0 - count.size().x, fr.center().y - count.size().y / 2.0), count, pal.text_dim);
             let hint = match &st.dest {
+                Some(d) if d.extracts() => "Folder to extract into, or a new one's path…",
                 Some(d) if d.mv => "Folder to move into…",
                 Some(_) => "Folder to copy into…",
                 None => "Open or expand a folder…",
@@ -2084,7 +2099,11 @@ fn goto(app: &mut App, ctx: &egui::Context, st: &mut GoToState) -> bool {
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(why).color(pal.danger));
             }
-            hints(ui, &[("↑↓", "navigate"), ("Enter", if d.mv { "move here" } else { "copy here" }), ("Tab", "expand"), ("Esc", "cancel")], &pal);
+            if d.extracts() {
+                hints(ui, &[("↑↓", "navigate"), ("Enter", "extract here"), ("Tab", "expand"), ("Ctrl+Enter", "use the path as typed"), ("Esc", "cancel")], &pal);
+            } else {
+                hints(ui, &[("↑↓", "navigate"), ("Enter", if d.mv { "move here" } else { "copy here" }), ("Tab", "expand"), ("Esc", "cancel")], &pal);
+            }
         } else if is_pathlike(&st.input) {
             hints(ui, &[("↑↓", "navigate"), ("Enter", "use"), ("Tab", "expand"), ("Ctrl+Enter", "open in new tab"), ("Esc", "dismiss")], &pal);
         } else {
@@ -2210,10 +2229,11 @@ fn cmd_row_as(ui: &mut Ui, app: &App, c: Cmd, title: &str) -> bool {
     enabled && resp.clicked()
 }
 
-fn palette(app: &mut App, ctx: &egui::Context, st: &mut PaletteState) -> bool {
+/// The hotkey being pressed for a command, asked for by the palette and by Options'
+/// shortcuts, and what to do when another command has it. True while it has the frame.
+fn capture_keys(app: &mut App, ctx: &egui::Context, capture: &mut Option<Capture>, conflict: &mut Option<(Cmd, Binding, Cmd)>) -> bool {
     let pal = app.pal;
-    // ---------------- hotkey capture
-    if let Some(cap) = st.capture.as_mut() {
+    if let Some(cap) = capture.as_mut() {
         let events = ctx.input(|i| i.events.clone());
         let mods = ctx.input(|i| i.modifiers);
         let mut finish = false;
@@ -2262,18 +2282,18 @@ fn palette(app: &mut App, ctx: &egui::Context, st: &mut PaletteState) -> bool {
             });
         });
         if cancel {
-            st.capture = None;
+            *capture = None;
         } else if finish {
             let binding = cap.seq.clone();
-            st.capture = None;
+            *capture = None;
             match app.keymap.conflicts(&binding, cmd) {
-                Some(other) => st.conflict = Some((cmd, binding, other)),
+                Some(other) => *conflict = Some((cmd, binding, other)),
                 None => add_binding(app, cmd, binding),
             }
         }
         return true;
     }
-    if let Some((cmd, binding, other)) = st.conflict.clone() {
+    if let Some((cmd, binding, other)) = conflict.clone() {
         let mut keep_open = true;
         centered(ctx, "hk_conflict", 440.0, &pal, |ui| {
             ui.label(format!("{} is already bound to “{}”.", commands::binding_to_string(&binding), other.info().title));
@@ -2282,21 +2302,29 @@ fn palette(app: &mut App, ctx: &egui::Context, st: &mut PaletteState) -> bool {
                 if plain_button(ui, "Replace", &pal).clicked() {
                     remove_binding(app, other, &binding);
                     add_binding(app, cmd, binding.clone());
-                    st.conflict = None;
+                    *conflict = None;
                 }
                 if plain_button(ui, "Add anyway", &pal).clicked() {
                     add_binding(app, cmd, binding.clone());
-                    st.conflict = None;
+                    *conflict = None;
                 }
                 if quiet_button(ui, "Cancel", &pal).clicked() {
-                    st.conflict = None;
+                    *conflict = None;
                 }
             });
         });
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            st.conflict = None;
+            *conflict = None;
         }
         let _ = &mut keep_open;
+        return true;
+    }
+    false
+}
+
+fn palette(app: &mut App, ctx: &egui::Context, st: &mut PaletteState) -> bool {
+    let pal = app.pal;
+    if capture_keys(app, ctx, &mut st.capture, &mut st.conflict) {
         return true;
     }
     // ---------------- list
@@ -2898,6 +2926,13 @@ pub(crate) enum Opt {
     Tour,
     CustomActions,
     CheckCopies,
+    Accent,
+    WindowButtons,
+    TerminalShell,
+    TerminalEverywhere,
+    AppsWindow,
+    CheatsheetOn,
+    ResetKeys,
 }
 
 /// The pages of Options, in the order of its left column.
@@ -2906,6 +2941,7 @@ pub(crate) enum Section {
     Appearance,
     Files,
     Mouse,
+    Keys,
     Preview,
     Search,
     Git,
@@ -2913,13 +2949,14 @@ pub(crate) enum Section {
 }
 
 impl Section {
-    pub(crate) const ALL: [Section; 7] = [Section::Appearance, Section::Files, Section::Mouse, Section::Preview, Section::Search, Section::Git, Section::System];
+    pub(crate) const ALL: [Section; 8] = [Section::Appearance, Section::Files, Section::Mouse, Section::Keys, Section::Preview, Section::Search, Section::Git, Section::System];
 
     pub(crate) fn name(self) -> &'static str {
         match self {
             Section::Appearance => "Appearance",
             Section::Files => "Files & folders",
             Section::Mouse => "Mouse & keyboard",
+            Section::Keys => "Shortcuts",
             Section::Preview => "Preview",
             Section::Search => "Search",
             Section::Git => "Git",
@@ -2933,6 +2970,7 @@ impl Section {
             Section::Appearance => "section Appearance",
             Section::Files => "section Files & folders",
             Section::Mouse => "section Mouse & keyboard",
+            Section::Keys => "section Shortcuts",
             Section::Preview => "section Preview",
             Section::Search => "section Search",
             Section::Git => "section Git",
@@ -2966,6 +3004,16 @@ impl Section {
                 p.rect_stroke(b, CornerRadius::same((b.width() / 2.0) as u8), st, StrokeKind::Middle);
                 p.line_segment([pos2(b.center().x, b.top() + 2.0), pos2(b.center().x, b.top() + b.height() * 0.36)], st);
             }
+            // A keyboard: its case, a row of keys and the space bar.
+            Section::Keys => {
+                let b = Rect::from_center_size(r.center(), vec2(r.width() * 0.96, r.height() * 0.68));
+                let st = Stroke::new(1.3, col);
+                p.rect_stroke(b, CornerRadius::same(2), st, StrokeKind::Middle);
+                for k in 0..3 {
+                    p.circle_filled(pos2(b.left() + b.width() * (0.24 + 0.26 * k as f32), b.top() + b.height() * 0.34), 0.9, col);
+                }
+                p.line_segment([pos2(b.left() + b.width() * 0.28, b.top() + b.height() * 0.7), pos2(b.right() - b.width() * 0.28, b.top() + b.height() * 0.7)], st);
+            }
             Section::Preview => paint_glyph(p, r, Glyph::Eye, col),
             Section::Search => paint_glyph(p, r, Glyph::Search, col),
             Section::Git => {
@@ -2980,12 +3028,14 @@ impl Section {
 /// its title and a short line saying what it does. The order is the order on screen.
 pub(crate) const OPTS: &[(Opt, Section, &str, &str, &str)] = &[
     (Opt::Theme, Section::Appearance, "Theme", "Color scheme", "The window's colors."),
+    (Opt::Accent, Section::Appearance, "Theme", "Accent color", "Each theme keeps the one you choose for it."),
     (Opt::FollowSystem, Section::Appearance, "Theme", "Follow system light/dark", "Switch between light and dark as the desktop does."),
     (Opt::SyntaxTheme, Section::Appearance, "Theme", "Code colors follow the theme", "Code in previews and diffs takes the theme's colors."),
     (Opt::Font, Section::Appearance, "Text", "Font", "Empty uses the system font."),
     (Opt::FontSize, Section::Appearance, "Text", "Font size", "Size of all text."),
     (Opt::Spacing, Section::Appearance, "Layout & motion", "Spacing", "From compact to roomy."),
     (Opt::Round, Section::Appearance, "Layout & motion", "Round corners", "Rounded panels, buttons and selections."),
+    (Opt::WindowButtons, Section::Appearance, "Layout & motion", "Window buttons", "Minimize, maximize, close. Off suits tiling window managers."),
     (Opt::RectButtons, Section::Appearance, "Layout & motion", "Rectangular window buttons", "Square minimize, maximize and close."),
     (Opt::AltRows, Section::Appearance, "Layout & motion", "Alternating row colors", "Stripe rows in Details view."),
     (Opt::InactiveOpacity, Section::Appearance, "Layout & motion", "Inactive panel opacity", "How visible unfocused panels stay."),
@@ -3022,6 +3072,8 @@ pub(crate) const OPTS: &[(Opt, Section, &str, &str, &str)] = &[
     (Opt::ReverseScroll, Section::Mouse, "Scrolling", "Reverse scroll direction", "Invert the mouse wheel."),
     (Opt::ScrollBeyond, Section::Mouse, "Scrolling", "Scroll beyond last item", "Scroll past the end of a list."),
     (Opt::CharKey, Section::Mouse, "Keyboard", "Character keys", "What typing letters in a list does."),
+    (Opt::CheatsheetOn, Section::Keys, "Cheatsheet", "Show the cheatsheet", "The shortcuts beside the files while you work."),
+    (Opt::ResetKeys, Section::Keys, "Cheatsheet", "Reset every shortcut", "Back to the ones Maia comes with."),
     (Opt::InspectorLayout, Section::Preview, "", "Inspector layout", "Where the inspector docks."),
     (Opt::InspectorFont, Section::Preview, "", "Inspector font", "For text previews; empty uses monospace."),
     (Opt::InspectorFontSize, Section::Preview, "", "Inspector font size", "Text size in previews."),
@@ -3033,11 +3085,14 @@ pub(crate) const OPTS: &[(Opt, Section, &str, &str, &str)] = &[
     (Opt::GitPictures, Section::Git, "", "Show GitHub pictures", "Asks GitHub by username or email; kept on this computer."),
     (Opt::Startup, Section::System, "Startup", "On startup", "What Maia shows when it starts."),
     (Opt::NewTab, Section::System, "Startup", "New tab shows", "The folder a new tab opens."),
-    (Opt::DefaultFm, Section::System, "System", "Default file manager", "Open folders from other apps in Maia."),
+    (Opt::DefaultFm, Section::System, "System", "Default file manager", "Other apps' folders, and their Open and Save dialogs."),
+    (Opt::AppsWindow, Section::System, "System", "Own window for other apps", "Folders they open get a small window, not a tab here."),
     (Opt::Picker, Section::System, "System", "Open and save dialog", "Pick files for other apps in Maia."),
-    (Opt::SingleInstance, Section::System, "System", "Reuse the open window", "Other apps and new launches open tabs here."),
+    (Opt::SingleInstance, Section::System, "System", "Reuse the open window", "Off for multiple windows: each launch opens its own."),
     (Opt::AssetCache, Section::System, "System", "Asset cache size", "Memory for thumbnails and previews."),
     (Opt::Editor, Section::System, "Developer", "Editor", "Empty finds one; a command can use {file} and {line}."),
+    (Opt::TerminalShell, Section::System, "Terminal", "Shell", "What a new terminal runs."),
+    (Opt::TerminalEverywhere, Section::System, "Terminal", "Terminal in every panel", "Its key and button open one under each split at once."),
     (Opt::Updates, Section::System, "Updates", "Check for updates", "Asks GitHub for a newer Maia, only when you check."),
     (Opt::Tour, Section::System, "Updates", "What's new", "What this version added, and the welcome tour."),
     (Opt::ConfigFile, Section::System, "Settings", "Config file", "Every option as text, in your editor."),
@@ -3051,6 +3106,7 @@ pub(crate) fn opt_parent(o: Opt) -> Option<Opt> {
         Opt::SizesSsd | Opt::SizesHdd | Opt::SizesNet => Some(Opt::CalcSizes),
         Opt::SingleClickFolders => Some(Opt::SingleClick),
         Opt::MeaningFolders | Opt::MeaningPictures => Some(Opt::Meaning),
+        Opt::RectButtons => Some(Opt::WindowButtons),
         _ => None,
     }
 }
@@ -3060,6 +3116,7 @@ fn parent_on(c: &crate::config::Config, o: Opt) -> bool {
         Some(Opt::CalcSizes) => c.folder_sizes,
         Some(Opt::SingleClick) => c.single_click,
         Some(Opt::Meaning) => c.semantic_search,
+        Some(Opt::WindowButtons) => c.window_buttons,
         _ => true,
     }
 }
@@ -3246,10 +3303,23 @@ fn opt_default(c: &mut crate::config::Config, o: Opt, reset: bool) -> bool {
     }
     match o {
         Opt::Theme => f!(theme),
+        Opt::Accent => {
+            let (t, same) = (c.theme, c.accent(c.theme).is_none());
+            if reset {
+                c.set_accent(t, None);
+            }
+            same
+        }
+        Opt::WindowButtons => f!(window_buttons),
+        Opt::TerminalShell => f!(terminal_shell),
+        Opt::TerminalEverywhere => f!(terminal_everywhere),
+        Opt::AppsWindow => f!(apps_own_window),
+        // Where the window stands, not a setting.
+        Opt::CheatsheetOn => true,
         // Lives in the desktop's settings, not Maia's: nothing to reset.
         Opt::DefaultFm | Opt::Picker => true,
         // Buttons, not settings.
-        Opt::ConfigFile | Opt::ResetAll | Opt::Install | Opt::Updates | Opt::Tour | Opt::CustomActions => true,
+        Opt::ConfigFile | Opt::ResetAll | Opt::Install | Opt::Updates | Opt::Tour | Opt::CustomActions | Opt::ResetKeys => true,
         Opt::SingleInstance => f!(single_instance),
         Opt::Meaning => f!(semantic_search),
         Opt::MeaningFolders => f!(semantic_folders),
@@ -3342,6 +3412,10 @@ fn option_control_inner(ui: &mut Ui, app: &mut App, o: Opt, pal: &Palette, layou
         }
         return false;
     }
+    if o == Opt::CheatsheetOn {
+        toggle(ui, &mut app.cheatsheet, &pal);
+        return false;
+    }
     let c = &mut app.cfg;
     match o {
         Opt::Font => ui.add(egui::TextEdit::singleline(&mut c.font_family).hint_text(egui::RichText::new("System font").color(pal.text_dim)).desired_width(150.0).margin(egui::Margin::symmetric(5, 2))).lost_focus(),
@@ -3358,7 +3432,7 @@ fn option_control_inner(ui: &mut Ui, app: &mut App, o: Opt, pal: &Palette, layou
         Opt::Theme => {
             // The theme as a small swatch and its name; the picker shows them all.
             let t = c.theme;
-            let p = theme::palette(t);
+            let p = theme::palette_with(t, c.accent(t));
             let mut open = false;
             // The row's controls run right to left: the button at the edge, then the name
             // and its swatch.
@@ -3417,7 +3491,37 @@ fn option_control_inner(ui: &mut Ui, app: &mut App, o: Opt, pal: &Palette, layou
         }
         Opt::IgnoredFiles => pick(ui, "ignored", &mut c.git_ignored, &pal, &[(IgnoredFiles::Dim, "Dim"), (IgnoredFiles::Hide, "Hide"), (IgnoredFiles::Show, "Show")]),
         Opt::MeaningFolders => ui.add(egui::TextEdit::singleline(&mut c.semantic_folders).hint_text(egui::RichText::new("~/Documents").color(pal.text_dim)).desired_width(150.0).margin(egui::Margin::symmetric(5, 2))).lost_focus(),
-        Opt::DefaultFm | Opt::Picker => false,
+        Opt::DefaultFm | Opt::Picker | Opt::CheatsheetOn => false,
+        Opt::Accent => accent_picker(ui, c, &pal),
+        Opt::WindowButtons => toggle(ui, &mut c.window_buttons, &pal),
+        Opt::TerminalEverywhere => toggle(ui, &mut c.terminal_everywhere, &pal),
+        Opt::AppsWindow => toggle(ui, &mut c.apps_own_window, &pal),
+        Opt::TerminalShell => {
+            // The login shell, those installed, and one written in the config file by hand.
+            let own = c.terminal_shell.clone();
+            let mut opts: Vec<(String, &str)> = vec![(String::new(), "Login shell")];
+            opts.extend(crate::terminal::shells().into_iter().map(|s| (s.to_string(), s)));
+            if !opts.iter().any(|o| o.0 == own) {
+                opts.push((own.clone(), own.as_str()));
+            }
+            pick(ui, "terminal shell", &mut c.terminal_shell, &pal, &opts)
+        }
+        Opt::ResetKeys => {
+            let n = c.hotkeys.len();
+            let mut done = false;
+            ui.add_enabled_ui(n > 0, |ui| {
+                let b = crate::kit::button_in(ui, "Reset", OPT_FIELD_H, false, &pal);
+                crate::ui::note_control(ui, b.rect, "option button");
+                done = b.clicked();
+            });
+            if n > 0 {
+                ui.label(egui::RichText::new(format!("{n} changed")).color(pal.text_dim));
+            }
+            if done {
+                c.hotkeys.clear();
+            }
+            done
+        }
         Opt::Updates => {
             update_control(ui, app, &pal);
             false
@@ -3485,6 +3589,53 @@ fn option_control_inner(ui: &mut Ui, app: &mut App, o: Opt, pal: &Palette, layou
         }
         Opt::NewTab => pick(ui, "newtab", &mut c.new_tab, &pal, &[(NewTabShows::Current, "Current folder"), (NewTabShows::Home, "Home"), (NewTabShows::Computer, "Computer")]),
     }
+}
+
+/// Accents to choose from at a glance, round the hues; the button beside them has the rest.
+const ACCENTS: [(&str, Color32); 7] = [
+    ("Red", Color32::from_rgb(0xe5, 0x48, 0x4d)),
+    ("Orange", Color32::from_rgb(0xf7, 0x7f, 0x2f)),
+    ("Yellow", Color32::from_rgb(0xe8, 0xb9, 0x31)),
+    ("Green", Color32::from_rgb(0x3f, 0xb9, 0x6b)),
+    ("Blue", Color32::from_rgb(0x3b, 0x82, 0xf6)),
+    ("Purple", Color32::from_rgb(0x9b, 0x6c, 0xf0)),
+    ("Pink", Color32::from_rgb(0xe8, 0x5a, 0xad)),
+];
+
+/// The accent of the theme in use, right to left: any colour at the edge, then the ready
+/// ones, the theme's own first. True when it changed.
+fn accent_picker(ui: &mut Ui, c: &mut crate::config::Config, pal: &Palette) -> bool {
+    let t = c.theme;
+    let own = theme::palette(t).accent;
+    let cur = c.accent(t).unwrap_or(own);
+    let mut to = None;
+    let mut rgb = [cur.r(), cur.g(), cur.b()];
+    let b = ui.color_edit_button_srgb(&mut rgb).on_hover_text("Any color");
+    crate::ui::note_control(ui, b.rect, "accent any");
+    if b.changed() {
+        to = Some(Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+    }
+    ui.spacing_mut().item_spacing.x = 2.0;
+    ui.add_space(4.0);
+    for (name, col) in ACCENTS.iter().rev().copied().chain([("The theme's own", own)]) {
+        if crate::ui::no_room(ui, 20.0) {
+            break;
+        }
+        let (r, resp) = ui.allocate_exact_size(vec2(18.0, 20.0), Sense::click());
+        crate::ui::note_control(ui, r, "accent");
+        let on = if name == "The theme's own" { c.accent(t).is_none() } else { c.accent(t) == Some(col) };
+        ui.painter().circle_filled(r.center(), if resp.hovered() { 6.5 } else { 5.5 }, col);
+        if on {
+            ui.painter().circle_stroke(r.center(), 8.0, Stroke::new(1.5, pal.text));
+        }
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, name));
+        if resp.on_hover_text(name).clicked() {
+            to = Some(col);
+        }
+    }
+    let Some(col) = to.filter(|c| *c != cur || *c == own) else { return false };
+    c.set_accent(t, Some(col).filter(|c| *c != own));
+    true
 }
 
 /// How a row of Options is drawn.
@@ -3634,8 +3785,12 @@ fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 /// Options: the sections on the left, the chosen one's settings in cards on the right.
 /// Typing searches every section at once and lists the matches with their section.
 fn options(app: &mut App, ctx: &egui::Context, st: &mut OptState) -> bool {
+    if capture_keys(app, ctx, &mut st.capture, &mut st.conflict) {
+        return true;
+    }
     let pal = app.pal;
-    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+    // (An open color picker takes Escape first.)
+    if !egui::Popup::is_any_open(ctx) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
         return false;
     }
     // The section shown last is shown again, for as long as Maia runs.
@@ -3685,8 +3840,11 @@ fn options(app: &mut App, ctx: &egui::Context, st: &mut OptState) -> bool {
         st.sel = 0;
         st.top = true;
     }
-    let searching = !st.query.trim().is_empty();
-    let rows: Vec<usize> = if searching { find_options(&st.query) } else { (0..OPTS.len()).filter(|&i| OPTS[i].1 == section).collect() };
+    // On the Shortcuts page the search finds commands, by name or by a key they have.
+    let keys_page = section == Section::Keys;
+    let finding = keys_page && !st.query.trim().is_empty();
+    let searching = !keys_page && !st.query.trim().is_empty();
+    let rows: Vec<usize> = if finding { vec![] } else if searching { find_options(&st.query) } else { (0..OPTS.len()).filter(|&i| OPTS[i].1 == section).collect() };
     // Install only for a copy that isn't the installed one.
     let all: Vec<usize> = rows.into_iter().filter(|&i| OPTS[i].0 != Opt::Install || !crate::install::installed_here()).collect();
     // A section's groups fold away, for as long as Maia runs; the keys walk the rows
@@ -3730,6 +3888,11 @@ fn options(app: &mut App, ctx: &egui::Context, st: &mut OptState) -> bool {
                     Opt::Install => cmd = Some(Cmd::Install),
                     Opt::Tour => cmd = Some(Cmd::WhatsNew),
                     Opt::CustomActions => cmd = Some(Cmd::CustomActions),
+                    Opt::CheatsheetOn => app.cheatsheet = !app.cheatsheet,
+                    Opt::ResetKeys => {
+                        app.cfg.hotkeys.clear();
+                        changed = true;
+                    }
                     Opt::Updates => {
                         if let crate::update::State::Available(r) = app.updater.state() {
                             app.updater.install(r, ctx);
@@ -3751,6 +3914,7 @@ fn options(app: &mut App, ctx: &egui::Context, st: &mut OptState) -> bool {
     let mut go_section = None;
     let mut clicked_row = None;
     let mut fold_click: Option<&'static str> = None;
+    let mut key_act: Option<(Cmd, RowAct)> = None;
     // A larger window than the other dialogs, of a fixed size so it does not jump
     // between sections; it shrinks with the window.
     let screen = ctx.content_rect();
@@ -3781,7 +3945,7 @@ fn options(app: &mut App, ctx: &egui::Context, st: &mut OptState) -> bool {
                 let fw = (ui.available_width() - 4.0).floor();
                 ui.allocate_ui_with_layout(vec2(fw, 0.0), top_down, |ui| {
                     ui.set_width(fw);
-                    let r = search_field(ui, &mut st.query, "Search options…", &mut st.focus, &pal, Glyph::Search);
+                    let r = search_field(ui, &mut st.query, if keys_page { "Search shortcuts, by name or key…" } else { "Search options…" }, &mut st.focus, &pal, Glyph::Search);
                     st.search_id = Some(r.id);
                     if std::mem::take(&mut st.cursor_end) {
                         if let Some(mut s) = egui::TextEdit::load_state(ui.ctx(), r.id) {
@@ -3796,7 +3960,8 @@ fn options(app: &mut App, ctx: &egui::Context, st: &mut OptState) -> bool {
                 }
             });
             let foot = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 22.0), inner.max);
-            hint_row(ui, foot, &[("↑↓", "options"), ("Ctrl PgUp PgDn", "sections"), ("Enter", "toggle"), ("Esc", "close")], &pal);
+            let keys: &[(&str, &str)] = if keys_page { &[("Ctrl PgUp PgDn", "sections"), ("Esc", "close")] } else { &[("↑↓", "options"), ("Ctrl PgUp PgDn", "sections"), ("Enter", "toggle"), ("Esc", "close")] };
+            hint_row(ui, foot, keys, &pal);
             let body = Rect::from_min_max(pos2(inner.left(), head.min_rect().bottom().round() + 2.0), pos2(inner.right(), foot.top() - 6.0));
             // A narrow window keeps only the sections' glyphs.
             let narrow = inner.width() < 620.0;
@@ -3808,17 +3973,19 @@ fn options(app: &mut App, ctx: &egui::Context, st: &mut OptState) -> bool {
             let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(side).layout(top_down));
             egui::ScrollArea::vertical().id_salt("opt sections").max_height(side.height()).auto_shrink([false, false]).show(&mut sui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
+                // Closer together in a short window, so every section stays in sight.
+                let rh = ((side.height() + 2.0) / Section::ALL.len() as f32 - 2.0).floor().clamp(22.0, 30.0);
                 // The section on show has a highlight that slides to it, under the rows.
                 if let Some(k) = Section::ALL.iter().position(|&s| s == section).filter(|_| !searching) {
                     let top = ui.cursor().top();
-                    let y = crate::kit::slide(ui.ctx(), Id::new("options section pill"), k as f32 * 32.0) + top;
-                    crate::kit::chosen(ui.painter(), Rect::from_min_size(pos2(ui.cursor().left(), y), vec2(ui.available_width(), 30.0)), 6, &pal);
+                    let y = crate::kit::slide(ui.ctx(), Id::new("options section pill"), k as f32 * (rh + 2.0)) + top;
+                    crate::kit::chosen(ui.painter(), Rect::from_min_size(pos2(ui.cursor().left(), y), vec2(ui.available_width(), rh)), 6, &pal);
                 }
                 for sec in Section::ALL {
                     let on = !searching && sec == section;
                     // While searching, sections without a match step back.
                     let quiet = searching && !hits.contains(&sec);
-                    let resp = rail_row(ui, on, &pal, |ui, r| {
+                    let resp = rail_row_h(ui, rh, on, &pal, |ui, r| {
                         let faint = pal.text_dim.gamma_multiply(0.55);
                         let (gc, tc) = if on { (crate::kit::on_lift(&pal), crate::kit::on_lift(&pal)) } else if quiet { (faint, faint) } else { (pal.text_dim, pal.text) };
                         let gx = if narrow { r.center().x } else { r.left() + 16.0 };
@@ -3905,7 +4072,9 @@ fn options(app: &mut App, ctx: &egui::Context, st: &mut OptState) -> bool {
                     }
                     k += n;
                 }
-                if all.is_empty() {
+                if keys_page {
+                    key_act = shortcut_list(ui, app, cw, &st.query, !all.is_empty(), &pal);
+                } else if all.is_empty() {
                     ui.add_space(28.0);
                     ui.vertical_centered(|ui| ui.label(egui::RichText::new("No option matches").size(12.5).color(pal.text_dim)));
                 }
@@ -3938,7 +4107,19 @@ fn options(app: &mut App, ctx: &egui::Context, st: &mut OptState) -> bool {
         st.top = true;
     }
     st.section = Some(section);
-    ctx.data_mut(|d| d.insert_temp(last_id, Section::ALL.iter().position(|s| *s == section).unwrap_or(0)));
+    // (Not the Shortcuts page, whose search finds no options.)
+    if section != Section::Keys {
+        ctx.data_mut(|d| d.insert_temp(last_id, Section::ALL.iter().position(|s| *s == section).unwrap_or(0)));
+    }
+    match key_act {
+        Some((c, RowAct::AddKey)) => st.capture = Some(Capture { cmd: c, seq: vec![], last: Instant::now() }),
+        Some((c, RowAct::Remove(b))) => remove_binding(app, c, &b),
+        Some((c, RowAct::Reset)) => {
+            app.cfg.hotkeys.remove(c.info().id);
+            app.set_config_changed();
+        }
+        _ => {}
+    }
     if toggle_compact {
         app.cfg.compact_lists = !app.cfg.compact_lists;
         changed = true;
@@ -3957,7 +4138,163 @@ fn options(app: &mut App, ctx: &egui::Context, st: &mut OptState) -> bool {
     !(close || (!combo_open && clicked_outside(ctx, rect)))
 }
 
+/// The Shortcuts page: every command under its category, with its shortcuts and the ways
+/// to add, take away and restore them. `below`: something is drawn above it.
+fn shortcut_list(ui: &mut Ui, app: &App, cw: f32, query: &str, below: bool, pal: &Palette) -> Option<(Cmd, RowAct)> {
+    let needle = query.trim().to_lowercase();
+    let q = fuzzy::Query::new(query);
+    let mut groups: Vec<(&str, Vec<Cmd>)> = vec![];
+    if needle.is_empty() {
+        for cat in Cat::ORDER.into_iter().filter(|&c| c != Cat::Quick) {
+            groups.push((cat.name(), ALL.iter().copied().filter(|c| c.info().cat == cat).collect()));
+        }
+    } else {
+        // Those whose key is typed first: "ctrl+s" asks what it does.
+        let has = |c: &Cmd| app.keymap.bindings(*c).iter().any(|b| commands::binding_to_string(b).to_lowercase() == needle);
+        let near = |c: &Cmd| needle.contains('+') && app.keymap.bindings(*c).iter().any(|b| commands::binding_to_string(b).to_lowercase().starts_with(&needle));
+        let mut v: Vec<Cmd> = ALL.iter().copied().filter(has).collect();
+        for c in ALL.iter().copied().filter(near).chain(find_commands(&app.ud, query)) {
+            if !v.contains(&c) {
+                v.push(c);
+            }
+        }
+        groups.push(("", v));
+    }
+    let row_h = if app.cfg.compact_lists { 28.0 } else { 34.0 };
+    let fill = mix(pal.raised, pal.bg, 0.45);
+    let mut out = None;
+    let mut top = !below;
+    for (name, cmds) in groups.iter().filter(|g| !g.1.is_empty()) {
+        if !std::mem::take(&mut top) {
+            ui.add_space(12.0);
+        }
+        if !name.is_empty() {
+            let (hr, _) = ui.allocate_exact_size(vec2(cw, 20.0), Sense::hover());
+            section_label(ui.painter(), pos2(hr.left() + 6.0, hr.center().y - 1.0), Align2::LEFT_CENTER, name, pal.text_dim);
+        }
+        let (card, _) = ui.allocate_exact_size(vec2(cw, cmds.len() as f32 * row_h), Sense::hover());
+        let rad = theme::corner(theme::R_MD);
+        crate::kit::card_surface(ui.painter(), card, rad, fill, theme::Elevation::Flat, pal);
+        for (j, &c) in cmds.iter().enumerate() {
+            let r = Rect::from_min_size(card.min + vec2(0.0, j as f32 * row_h), vec2(cw, row_h));
+            if ui.is_rect_visible(r) {
+                if let Some(a) = shortcut_row(ui, app, c, r, j == 0, &q, pal) {
+                    out = Some((c, a));
+                }
+            }
+        }
+        crate::kit::card_edge(ui.painter(), card, rad, 0.0, pal);
+    }
+    if groups.iter().all(|g| g.1.is_empty()) {
+        ui.add_space(28.0);
+        ui.vertical_centered(|ui| ui.label(egui::RichText::new("No shortcut matches").size(12.5).color(pal.text_dim)));
+    }
+    out
+}
+
+/// One command of the Shortcuts page: its name on the left; on the right its shortcuts (a
+/// click takes one away), the button that adds one and, once changed, the reset arrow.
+fn shortcut_row(ui: &mut Ui, app: &App, c: Cmd, r: Rect, first: bool, q: &fuzzy::Query, pal: &Palette) -> Option<RowAct> {
+    let info = c.info();
+    if !first {
+        row_rule(ui.painter(), r, 14.0, pal);
+    }
+    let resp = ui.interact(r, Id::new(("shortcut row", info.id)), Sense::hover());
+    if ui.rect_contains_pointer(r) {
+        ui.painter().rect_filled(r.shrink2(vec2(4.0, 2.0)), theme::corner(theme::R_SM), crate::kit::touch(pal));
+    }
+    let cy = r.center().y;
+    let mut out = None;
+    let mut button = |ui: &mut Ui, x: f32, g: Glyph, what: &'static str, tip: &str| -> bool {
+        let br = Rect::from_center_size(pos2(x, cy), Vec2::splat(20.0));
+        crate::ui::note_control(ui, br, what);
+        let resp = ui.interact(br, Id::new((what, info.id)), Sense::click()).on_hover_text(tip);
+        if resp.hovered() {
+            ui.painter().rect_filled(br, theme::corner(theme::R_XS), crate::kit::touch(pal));
+        }
+        paint_glyph(ui.painter(), br.shrink(4.0), g, if resp.hovered() { pal.text } else { pal.text_dim });
+        resp.clicked()
+    };
+    let mut x = r.right() - 20.0;
+    if button(ui, x, Glyph::Plus, "add shortcut", "Add a shortcut: press the keys") {
+        out = Some(RowAct::AddKey);
+    }
+    x -= 22.0;
+    if app.cfg.hotkeys.contains_key(info.id) && button(ui, x, Glyph::Refresh, "reset shortcut", "Back to the default") {
+        out = Some(RowAct::Reset);
+    }
+    x -= 16.0;
+    for b in app.keymap.bindings(c).iter().rev() {
+        let label = commands::binding_to_string(b);
+        let w = crate::kit::hotkey(ui.painter(), pos2(x, cy), &label, pal);
+        let cr = Rect::from_min_max(pos2(x - w, cy - 9.0), pos2(x, cy + 9.0));
+        crate::ui::note_control(ui, cr, "shortcut");
+        let resp = ui.interact(cr, Id::new(("shortcut", info.id, &label)), Sense::click()).on_hover_text("Click to remove");
+        if resp.hovered() {
+            ui.painter().line_segment([pos2(cr.left() - 1.0, cy), pos2(cr.right() + 1.0, cy)], Stroke::new(1.5, pal.danger));
+        }
+        if resp.clicked() {
+            out = Some(RowAct::Remove(b.clone()));
+        }
+        x -= w + 6.0;
+    }
+    // A terminal's own key, which works only inside it.
+    if let Some(k) = crate::terminal::own_key(c, &app.cfg) {
+        let g = ui.painter().layout_no_wrap("in the terminal".into(), FontId::proportional(11.0), pal.text_dim);
+        x -= g.size().x;
+        ui.painter().galley(pos2(x, cy - g.size().y / 2.0), g, pal.text_dim);
+        x -= 6.0;
+        x -= crate::kit::hotkey(ui.painter(), pos2(x, cy), k, pal) + 6.0;
+    }
+    let tx = r.left() + 14.0;
+    let mut job = highlight_job(info.title, q, FontId::proportional(12.5), pal.text, pal.accent);
+    job.wrap = egui::text::TextWrapping { max_width: (x - 8.0 - tx).max(24.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    let g = ui.fonts_mut(|f| f.layout_job(job));
+    ui.painter().galley(pos2(tx, (cy - g.size().y / 2.0).round()), g, pal.text);
+    resp.on_hover_text(info.desc);
+    out
+}
+
 // ------------------------------------------------------------------ small popups
+
+/// The menu of a status bar's terminal button: another shell, by name or the usual one,
+/// one in every panel, and closing this panel's.
+fn terminal_menu(app: &mut App, ctx: &egui::Context, panel: u64, button: Rect) -> bool {
+    let pal = app.pal;
+    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        return false;
+    }
+    let shells = crate::terminal::shells();
+    let open = app.panels.get(&panel).is_some_and(|p| !p.term.shells.is_empty());
+    let mut act: Option<Box<dyn FnOnce(&mut App)>> = None;
+    let (_, rect) = anchored_from(ctx, "terminalmenu", pos2(button.right(), button.top() - 4.0), Align2::RIGHT_BOTTOM, 260.0, &pal, |ui| {
+        if menu_item(ui, "New terminal", app.keymap.label(Cmd::NewTerminal), &pal) {
+            act = Some(Box::new(move |app| crate::terminal::new_shell(app, panel, None)));
+        }
+        for s in &shells {
+            let s = *s;
+            if menu_item(ui, &format!("New {s}"), None, &pal) {
+                act = Some(Box::new(move |app| crate::terminal::new_shell(app, panel, Some(s))));
+            }
+        }
+        menu_sep(ui, &pal);
+        if menu_item(ui, "One in every panel", app.keymap.label(Cmd::TerminalAll), &pal) {
+            act = Some(Box::new(crate::terminal::open_all));
+        }
+        if menu_action(ui, "Close this one", None, open, &pal) {
+            act = Some(Box::new(move |app| crate::terminal::press(app, panel)));
+        }
+        menu_sep(ui, &pal);
+        if menu_item(ui, "Terminal options…", None, &pal) {
+            act = Some(Box::new(|app| app.popup = Popup::options_at(Section::System)));
+        }
+    });
+    if let Some(a) = act {
+        app.actions.push(Action::Run(a));
+        return false;
+    }
+    !clicked_outside(ctx, rect)
+}
 
 fn types(app: &mut App, ctx: &egui::Context, panel: u64, query: &mut String) -> bool {
     let pal = app.pal;
@@ -5077,9 +5414,10 @@ fn themes(app: &mut App, ctx: &egui::Context) -> bool {
     let focused = ctx.memory(|m| m.focused());
     let in_search = focused.is_some() && focused == st.search_id;
     let other_field = focused.is_some_and(|f| !in_search && egui::TextEdit::load_state(ctx, f).is_some());
+    let picking = egui::Popup::is_any_open(ctx);
     let (left, right, up, down, home, end, enter, esc) = ctx.input_mut(|i| {
         let mut k = |key| !other_field && i.consume_key(Modifiers::NONE, key);
-        (k(Key::ArrowLeft), k(Key::ArrowRight), k(Key::ArrowUp), k(Key::ArrowDown), k(Key::Home), k(Key::End), k(Key::Enter), i.consume_key(Modifiers::NONE, Key::Escape))
+        (k(Key::ArrowLeft), k(Key::ArrowRight), k(Key::ArrowUp), k(Key::ArrowDown), k(Key::Home), k(Key::End), k(Key::Enter), !picking && i.consume_key(Modifiers::NONE, Key::Escape))
     });
     if !in_search && !other_field {
         let typed = ctx.input_mut(|i| {
@@ -5154,6 +5492,7 @@ fn themes(app: &mut App, ctx: &egui::Context) -> bool {
     }
     let mut hovered = None;
     let mut syntax = app.cfg.syntax_theme;
+    let mut accent = false;
     let mut cards = vec![];
     // Options' size: a fixed window that shrinks with a small one.
     let screen = ctx.content_rect();
@@ -5221,6 +5560,13 @@ fn themes(app: &mut App, ctx: &egui::Context) -> bool {
                 if b.clicked() {
                     done = true;
                 }
+                // The accent of the theme in use, as in Options.
+                if ui.available_width() > 260.0 {
+                    ui.add_space(10.0);
+                    accent |= accent_picker(ui, &mut app.cfg, &pal);
+                    ui.add_space(2.0);
+                    ui.label(egui::RichText::new("Accent").size(12.5).color(pal.text));
+                }
             });
             // The cards, in a grid that follows the width.
             let body = Rect::from_min_max(pos2(inner.left(), head.min_rect().bottom().round() + 4.0), pos2(inner.right(), foot.top() - 14.0));
@@ -5272,7 +5618,7 @@ fn themes(app: &mut App, ctx: &egui::Context) -> bool {
                                 if focus && std::mem::take(&mut st.scroll_to_focus) {
                                     ui.scroll_to_rect(r.expand(gap / 2.0), None);
                                 }
-                                let p = theme::palette(t);
+                                let p = theme::palette_with(t, app.cfg.accent(t));
                                 // A small card: the hairline and lit top edge of every card, lifted
                                 // under the pointer; the one in use stands in the accent's glow.
                                 let cr = theme::corner(theme::R_MD);
@@ -5338,12 +5684,15 @@ fn themes(app: &mut App, ctx: &egui::Context) -> bool {
         app.cfg.theme = t;
         app.set_config_changed();
     }
+    if accent {
+        app.set_config_changed();
+    }
     if syntax != app.cfg.syntax_theme {
         app.cfg.syntax_theme = syntax;
         app.set_config_changed();
     }
     // (Not the click that opened it.)
-    let clicked_out = !fresh && clicked_outside(ctx, area.response.rect);
+    let clicked_out = !fresh && !egui::Popup::is_any_open(ctx) && clicked_outside(ctx, area.response.rect);
     ctx.data_mut(|d| d.insert_temp(sid, st));
     if done || clicked_out {
         app.popup = Popup::options();
@@ -6461,7 +6810,7 @@ fn main_menu(app: &mut App, ctx: &egui::Context) -> bool {
             }
         }
         menu_sep(ui, &pal);
-        for c in [Cmd::Options, Cmd::Palette, Cmd::GoTo, Cmd::OpenConfig, Cmd::RevealConfig] {
+        for c in [Cmd::Options, Cmd::Palette, Cmd::Cheatsheet, Cmd::EditShortcuts, Cmd::GoTo, Cmd::OpenConfig, Cmd::RevealConfig] {
             if cmd_item(ui, app, c) {
                 run = Some(c);
             }
@@ -7845,6 +8194,9 @@ pub fn compact_button(ui: &mut Ui, on: bool, pal: &Palette) -> egui::Response {
 fn opt_flip(c: &mut crate::config::Config, o: Opt) -> bool {
     let b: &mut bool = match o {
         Opt::RectButtons => &mut c.rect_buttons,
+        Opt::WindowButtons => &mut c.window_buttons,
+        Opt::TerminalEverywhere => &mut c.terminal_everywhere,
+        Opt::AppsWindow => &mut c.apps_own_window,
         Opt::FollowSystem => &mut c.follow_system_theme,
         Opt::SyntaxTheme => &mut c.syntax_theme,
         Opt::Round => &mut c.round_corners,

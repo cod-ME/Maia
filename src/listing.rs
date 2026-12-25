@@ -1236,7 +1236,7 @@ pub(crate) fn sel_line(pal: &Palette, active: bool) -> Color32 {
 /// Alternate rows: barely there, a breath of the text's colour over the card (the option
 /// still decides whether they show). A high-contrast theme keeps its own.
 pub(crate) fn stripe(pal: &Palette) -> Color32 {
-    if pal.strong { pal.alt } else { pal.text.gamma_multiply(if pal.dark { 0.022 } else { 0.03 }) }
+    if pal.strong || pal.oled() { pal.alt } else { pal.text.gamma_multiply(if pal.dark { 0.022 } else { 0.03 }) }
 }
 
 /// A run of picked rows in `r` (their union), as one shape: rounded at an end unless the
@@ -2006,6 +2006,10 @@ fn grid(ui: &mut Ui, rect: Rect, t: &mut Tab, env: &mut Env, q: &fuzzy::Query, m
                     let sel_at = |k: usize| view.get(k).is_some_and(|x| t.selected.contains(x));
                     let up = i % rows_per_col != 0 && sel_at(i.wrapping_sub(1));
                     let shape = r.shrink2(vec2(3.0, 0.0));
+                    // Pitch Black tells its rows apart here too: nothing else would.
+                    if pal.oled() && env.cfg.alt_rows && i % rows_per_col % 2 == 1 && !selected {
+                        ui.painter().rect_filled(shape.shrink2(vec2(0.0, 0.5)), theme::corner(theme::R_SM), stripe(&pal));
+                    }
                     if selected && (!up || i == first) {
                         let mut end = i + 1;
                         while end < last && end % rows_per_col != 0 && sel_at(end) {

@@ -915,6 +915,11 @@ impl Sim {
         self.app.panels.get(&self.app.active).map(|p| p.tab()).unwrap_or_else(|| self.fail("no active panel"))
     }
 
+    /// The active panel's terminal.
+    pub fn term(&self) -> &crate::terminal::Pane {
+        self.app.term().unwrap_or_else(|| self.fail("no active panel"))
+    }
+
     pub fn tab_mut(&mut self) -> &mut crate::tab::Tab {
         let id = self.app.active;
         self.app.panels.get_mut(&id).map(|p| p.tab_mut()).expect("an active panel")
@@ -2618,10 +2623,10 @@ pub fn monkey_step(s: &mut Sim, rng: &mut Rng) {
             // The terminal's own: shells opened, closed and switched, the scrollback by
             // keys and found in, links under Ctrl, words and lines clicked, a program
             // that hears the mouse, Shift dragging over it.
-            if s.app.terminal.shells.is_empty() || !s.app.terminal.focused {
+            if s.term().shells.is_empty() || !s.term().focused {
                 s.act("key ctrl+Backtick");
             }
-            let top = (h - s.app.terminal.height.min(h * 0.8)).max(0.0) + 40.0;
+            let top = (h - s.term().height.min(h * 0.8)).max(0.0) + 40.0;
             let q = |rng: &mut Rng| (rng.f(0.0, w), rng.f(top.min(h - 1.0), h));
             match rng.below(9) {
                 0 => s.act(&format!("key {}", rng.pick(&["ctrl+shift+t", "ctrl+shift+w", "ctrl+shift+PageDown", "ctrl+shift+PageUp"]))),
@@ -4724,6 +4729,8 @@ mod journeys {
         look(&mut s, "keyboard ring");
         s.shot("options-keys");
         // Preview: a choice steps on with a click.
+        s.act("key ctrl+PageDown");
+        assert_eq!(opt_section(&s), Some(Section::Keys));
         s.act("key ctrl+PageDown");
         assert_eq!(opt_section(&s), Some(Section::Preview));
         let layout = s.app.cfg.inspector_layout.clone();
@@ -9669,6 +9676,8 @@ mod journeys {
         assert_eq!(s.app.cfg.editor, "nvim");
         s.app.popup = Popup::options_at(crate::popups::Section::System);
         s.idle(4);
+        s.scroll_popup_to("Developer");
+        s.idle(15);
         assert!(some_text(&s, "Developer") && some_text(&s, "nvim"), "the Developer group in Startup & system");
         shot_still(&mut s, "options-developer");
         s.act("key Escape");
@@ -9777,11 +9786,11 @@ mod journeys {
         let home = fixture("terminal");
         let docs = home.join("Documents");
         let mut s = Sim::new(&home, vec2(1280.0, 800.0));
-        let idle = |s: &Sim| s.app.terminal.pty().is_some_and(|p| p.idle());
+        let idle = |s: &Sim| s.term().pty().is_some_and(|p| p.idle());
         s.act("key ctrl+Backtick");
-        assert!(s.app.terminal.pty().is_some() && s.app.terminal.focused, "open, with the keyboard");
-        wait_until(&mut s, "the prompt", 10, |s| idle(s) && !s.app.terminal.text().trim().is_empty());
-        let pid = s.app.terminal.pty().and_then(|p| p.pid()).unwrap();
+        assert!(s.term().pty().is_some() && s.term().focused, "open, with the keyboard");
+        wait_until(&mut s, "the prompt", 10, |s| idle(s) && !s.term().text().trim().is_empty());
+        let pid = s.term().pty().and_then(|p| p.pid()).unwrap();
         let cwd = || std::fs::read_link(format!("/proc/{pid}/cwd")).ok();
         assert_eq!(cwd(), Some(home.clone()), "started in the folder shown");
         // Ctrl+A is the shell's (start of the line) here, not Select All.
@@ -9800,14 +9809,14 @@ mod journeys {
         // A line longer than a narrow window and the icons a prompt draws: narrowed, the
         // line wraps at the new width and the shell is told it; widened, it is one row.
         let long: String = (0..30).map(|i| format!("w{i:02}-")).collect();
-        let rows = |s: &Sim| s.app.terminal.text();
+        let rows = |s: &Sim| s.term().text();
         s.act("text printf 'w%02d-' $(seq 0 29); echo; printf '\\uf07b \\ue0a0 \\uf015 \\uf017\\n'");
         s.act("key enter");
         wait_until(&mut s, "the long line", 10, |s| idle(s) && rows(s).lines().any(|l| l.contains(&long)));
         s.idle(10);
         s.shot("terminal-icons");
         s.resize(560.0, 800.0);
-        let size = |s: &Sim| s.app.terminal.pty().map(|p| {
+        let size = |s: &Sim| s.term().pty().map(|p| {
             let t = p.shared.term();
             (t.screen.cols, t.screen.rows)
         }).unwrap_or_default();
@@ -9844,26 +9853,26 @@ mod journeys {
         wait_until(&mut s, "the numbers", 10, |s| some_text(s, "300"));
         let body = s.text_rect("300");
         s.act(&format!("scroll {:.0} {:.0} 5", body.center().x, body.center().y));
-        let back = s.app.terminal.pty().map(|p| p.shared.term().screen.scroll).unwrap();
+        let back = s.term().pty().map(|p| p.shared.term().screen.scroll).unwrap();
         assert!(back > 0, "scrolled back");
         s.act("text x");
-        assert_eq!(s.app.terminal.pty().map(|p| p.shared.term().screen.scroll), Some(0));
+        assert_eq!(s.term().pty().map(|p| p.shared.term().screen.scroll), Some(0));
         s.act("key backspace");
         // A click on the files takes the keyboard; the key gives it back, then closes.
         let list = s.app.panels[&s.app.active].list_rect;
         s.act(&format!("click {:.0} {:.0}", list.center().x, list.center().y));
-        assert!(!s.app.terminal.focused);
+        assert!(!s.term().focused);
         s.act("key ctrl+Backtick");
-        assert!(s.app.terminal.focused && s.app.terminal.pty().is_some());
+        assert!(s.term().focused && s.term().pty().is_some());
         s.act("key ctrl+Backtick");
-        assert!(s.app.terminal.pty().is_none(), "closed");
+        assert!(s.term().pty().is_none(), "closed");
         wait_until(&mut s, "the shell reaped", 10, |_| !Path::new(&format!("/proc/{pid}")).exists());
         s.idle(20);
         // In a light theme too.
         s.app.cfg.theme = crate::theme::ThemeName::Paper;
         go(&mut s, &home.join("Code/maia"));
         s.act("key ctrl+Backtick");
-        wait_until(&mut s, "the prompt (light)", 10, |s| idle(s) && !s.app.terminal.text().trim().is_empty());
+        wait_until(&mut s, "the prompt (light)", 10, |s| idle(s) && !s.term().text().trim().is_empty());
         s.act("text printf '\\033[1;31mred \\033[32mgreen \\033[34mblue \\033[0;7m inverse \\033[0m\\n'; ls");
         s.act("key enter");
         wait_until(&mut s, "ls", 10, |s| s.texts.iter().any(|(_, t)| t.contains("Cargo.toml") && t.contains("README")));
@@ -9872,7 +9881,7 @@ mod journeys {
         // The shell ending closes the pane.
         s.act("text exit");
         s.act("key enter");
-        wait_until(&mut s, "the pane closed", 10, |s| s.app.terminal.pty().is_none());
+        wait_until(&mut s, "the pane closed", 10, |s| s.term().pty().is_none());
         s.app.cfg.theme = crate::theme::ThemeName::default();
         look(&mut s, "after the terminal");
         report("terminal", &s);
@@ -9902,9 +9911,9 @@ mod journeys {
         let home = fixture("terminal-tabs");
         let (docs, music, pics) = (home.join("Documents"), home.join("Music"), home.join("Pictures"));
         let mut s = Sim::new(&home, vec2(1280.0, 800.0));
-        let idle = |s: &Sim| s.app.terminal.pty().is_some_and(|p| p.idle());
-        let cwd = |s: &Sim, i: usize| s.app.terminal.shells.get(i).and_then(|sh| sh.pty.cwd());
-        let ready = |s: &mut Sim, what: &str| wait_until(s, what, 10, |s| idle(s) && (s.app.terminal.text().contains('$') || s.app.terminal.text().contains('#')));
+        let idle = |s: &Sim| s.term().pty().is_some_and(|p| p.idle());
+        let cwd = |s: &Sim, i: usize| s.term().shells.get(i).and_then(|sh| sh.pty.cwd());
+        let ready = |s: &mut Sim, what: &str| wait_until(s, what, 10, |s| idle(s) && (s.term().text().contains('$') || s.term().text().contains('#')));
         s.act("key ctrl+Backtick");
         ready(&mut s, "the prompt");
         s.idle(2);
@@ -9916,7 +9925,7 @@ mod journeys {
         wait_until(&mut s, "the first shell in Documents", 10, |s| cwd(s, 0) == Some(docs.clone()));
         wait_until(&mut s, "its prompt", 10, idle);
         s.act("key ctrl+shift+t");
-        assert_eq!((s.app.terminal.shells.len(), s.app.terminal.cur), (2, 1));
+        assert_eq!((s.term().shells.len(), s.term().cur), (2, 1));
         ready(&mut s, "the second prompt");
         assert_eq!(cwd(&s, 1), Some(docs.clone()), "started in the folder shown");
         assert!(!some_text(&s, "one-here"), "a screen of its own");
@@ -9927,13 +9936,13 @@ mod journeys {
         s.idle(20);
         s.shot("terminal-tabs");
         s.act("key ctrl+shift+PageUp");
-        assert_eq!(s.app.terminal.cur, 0);
+        assert_eq!(s.term().cur, 0);
         s.idle(2);
         assert!(some_text(&s, "one-here") && !some_text(&s, "two-here"));
         s.act("key ctrl+shift+PageDown");
         s.act("key ctrl+shift+PageDown");
-        assert_eq!(s.app.terminal.cur, 0, "round the end");
-        assert!(s.app.terminal.focused, "the keyboard stays in the terminal");
+        assert_eq!(s.term().cur, 0, "round the end");
+        assert!(s.term().focused, "the keyboard stays in the terminal");
         // The shell shown follows the panel; the other stays where it was.
         go(&mut s, &music);
         wait_until(&mut s, "the first shell in Music", 10, |s| cwd(s, 0) == Some(music.clone()));
@@ -9941,7 +9950,7 @@ mod journeys {
         assert_eq!(cwd(&s, 1), Some(docs.clone()), "the hidden shell stayed");
         let tabs = controls_named("terminal tab");
         s.act(&format!("click {:.0} {:.0}", tabs[1].center().x, tabs[1].center().y));
-        assert_eq!(s.app.terminal.cur, 1);
+        assert_eq!(s.term().cur, 1);
         s.idle(20);
         assert_eq!(cwd(&s, 1), Some(docs.clone()), "shown again, it goes on from where it was");
         go(&mut s, &pics);
@@ -9949,16 +9958,16 @@ mod journeys {
         assert_eq!(cwd(&s, 0), Some(music.clone()));
         // From the palette and the +.
         s.cmd(NewTerminal);
-        assert_eq!((s.app.terminal.shells.len(), s.app.terminal.cur), (3, 2));
+        assert_eq!((s.term().shells.len(), s.term().cur), (3, 2));
         // Once its tab has grown in, and the + moved along.
         s.idle(10);
         click_control(&mut s, "terminal new");
-        assert_eq!((s.app.terminal.shells.len(), s.app.terminal.cur), (4, 3));
+        assert_eq!((s.term().shells.len(), s.term().cur), (4, 3));
         ready(&mut s, "the fourth prompt");
         s.cmd(PrevTerminal);
-        assert_eq!(s.app.terminal.cur, 2);
+        assert_eq!(s.term().cur, 2);
         s.cmd(NextTerminal);
-        assert_eq!(s.app.terminal.cur, 3);
+        assert_eq!(s.term().cur, 3);
         // A tab is named for its folder, as the panels' tabs are, with the whole path as
         // its tooltip; a cd typed by hand renames it once the shell is back at its prompt.
         let in_tab = |s: &Sim, want: &str| {
@@ -9984,24 +9993,24 @@ mod journeys {
         look(&mut s, "four terminals, narrow");
         s.resize(1280.0, 800.0);
         // Closing: the key, the ×, a middle click; the next one along shows.
-        let pids: Vec<u32> = s.app.terminal.shells.iter().filter_map(|sh| sh.pty.pid()).collect();
+        let pids: Vec<u32> = s.term().shells.iter().filter_map(|sh| sh.pty.pid()).collect();
         // Once the pane has eased to the new height.
         s.settle();
         click_control(&mut s, "terminal tab");
         s.act("key ctrl+shift+w");
-        assert_eq!((s.app.terminal.shells.len(), s.app.terminal.cur), (3, 0));
+        assert_eq!((s.term().shells.len(), s.term().cur), (3, 0));
         wait_until(&mut s, "the closed shell reaped", 10, |_| !Path::new(&format!("/proc/{}", pids[0])).exists());
         // Once the closed tab's room has closed up.
         s.idle(10);
         // The ×, at the shown tab's right end.
-        let t = controls_named("terminal tab")[s.app.terminal.cur];
+        let t = controls_named("terminal tab")[s.term().cur];
         s.act(&format!("move {:.0} {:.0}", t.right() - 14.0, t.center().y));
         s.act(&format!("click {:.0} {:.0}", t.right() - 14.0, t.center().y));
-        assert_eq!(s.app.terminal.shells.len(), 2);
+        assert_eq!(s.term().shells.len(), 2);
         s.idle(10);
         let tabs = controls_named("terminal tab");
         s.act(&format!("click {:.0} {:.0} middle", tabs[1].center().x, tabs[1].center().y));
-        assert_eq!(s.app.terminal.shells.len(), 1);
+        assert_eq!(s.term().shells.len(), 1);
         s.idle(2);
         assert!(controls_named("terminal tab").is_empty(), "one again: no tabs");
         s.act("key ctrl+shift+t");
@@ -10009,17 +10018,17 @@ mod journeys {
         // A shell that ends closes its tab, the last one the pane.
         s.act("text exit");
         s.act("key enter");
-        wait_until(&mut s, "the ended shell's tab gone", 10, |s| s.app.terminal.shells.len() == 1);
-        assert!(s.app.terminal.pty().is_some());
+        wait_until(&mut s, "the ended shell's tab gone", 10, |s| s.term().shells.len() == 1);
+        assert!(s.term().pty().is_some());
         s.act("key ctrl+shift+w");
-        assert!(s.app.terminal.pty().is_none(), "the last one closed the pane");
+        assert!(s.term().pty().is_none(), "the last one closed the pane");
         // A light theme, no animations, split panels.
         s.app.cfg.theme = crate::theme::ThemeName::Paper;
         s.app.cfg.animations = false;
         s.cmd(SplitRight);
         s.act("key ctrl+Backtick");
         s.act("key ctrl+shift+t");
-        assert_eq!(s.app.terminal.shells.len(), 2);
+        assert_eq!(s.term().shells.len(), 2);
         ready(&mut s, "a prompt (light)");
         s.idle(2);
         assert_eq!(controls_named("terminal tab").len(), 2, "tabs at once, without growing in");
@@ -10029,9 +10038,9 @@ mod journeys {
         s.shot("terminal-tabs-light");
         look(&mut s, "terminals, light and split");
         s.act("key Escape");
-        assert!(s.app.terminal.focused, "Escape gave the keyboard back to the shell");
+        assert!(s.term().focused, "Escape gave the keyboard back to the shell");
         s.act("key ctrl+Backtick");
-        assert!(s.app.terminal.pty().is_none());
+        assert!(s.term().pty().is_none());
         s.app.cfg.theme = crate::theme::ThemeName::default();
         s.app.cfg.animations = true;
         look(&mut s, "after the terminals");
@@ -10049,13 +10058,13 @@ mod journeys {
         }
         let home = fixture("terminal-find");
         let mut s = Sim::new(&home, vec2(1280.0, 800.0));
-        let idle = |s: &Sim| s.app.terminal.pty().is_some_and(|p| p.idle());
-        let screen = |s: &Sim| s.app.terminal.pty().map(|p| {
+        let idle = |s: &Sim| s.term().pty().is_some_and(|p| p.idle());
+        let screen = |s: &Sim| s.term().pty().map(|p| {
             let t = p.shared.term();
             (t.screen.scroll, t.screen.history(), t.screen.rows)
         }).unwrap();
         s.act("key ctrl+Backtick");
-        wait_until(&mut s, "the prompt", 10, |s| idle(s) && !s.app.terminal.text().trim().is_empty());
+        wait_until(&mut s, "the prompt", 10, |s| idle(s) && !s.term().text().trim().is_empty());
         s.act("text seq 1 400");
         s.act("key enter");
         wait_until(&mut s, "the numbers", 10, |s| idle(s) && some_text(s, "400"));
@@ -10075,40 +10084,40 @@ mod journeys {
         // The find bar leaves the newest rows in sight: the top ones make room for it.
         s.act("key ctrl+shift+f");
         s.idle(10);
-        let prompt = s.app.terminal.text().lines().rev().find(|l| !l.trim().is_empty()).unwrap_or_default().to_string();
+        let prompt = s.term().text().lines().rev().find(|l| !l.trim().is_empty()).unwrap_or_default().to_string();
         let r = s.text_rect(&prompt);
         assert!(r.bottom() <= s.size.y - crate::findbar::BAR_H + 0.5, "the prompt above the bar: {r:?}");
         s.act("key Escape");
-        assert!(s.app.terminal.found().is_none());
+        assert!(s.term().found().is_none());
         // Find.
         s.act("key shift+PageUp");
         s.act("key ctrl+shift+f");
         s.idle(2);
-        assert!(s.app.terminal.found().is_some());
+        assert!(s.term().found().is_some());
         s.act("text 37");
         s.idle(3);
         // 37, 137, 237, 337, 370 to 379: the newest first.
-        let (n, cur, hit) = s.app.terminal.found().unwrap();
+        let (n, cur, hit) = s.term().found().unwrap();
         assert_eq!((n, cur), (14, 13));
         assert!(some_text(&s, "14 of 14"));
-        let text = |s: &Sim, h: crate::vt::Span| s.app.terminal.pty().unwrap().shared.term().screen.text(h.0, h.1);
+        let text = |s: &Sim, h: crate::vt::Span| s.term().pty().unwrap().shared.term().screen.text(h.0, h.1);
         assert_eq!(text(&s, hit.unwrap()), "37");
         s.act("key enter");
-        let (_, cur, hit) = s.app.terminal.found().unwrap();
+        let (_, cur, hit) = s.term().found().unwrap();
         assert_eq!(cur, 0, "Enter goes on past the last to the first");
         s.idle(2);
         assert!(some_text(&s, "1 of 14") && some_text(&s, "37"), "scrolled to it");
         assert!(screen(&s).0 > 300, "far back");
         assert_eq!(hit.map(|h| text(&s, h)).as_deref(), Some("37"));
         s.act("key shift+Enter");
-        assert_eq!(s.app.terminal.found().unwrap().1, 13);
+        assert_eq!(s.term().found().unwrap().1, 13);
         s.act("key shift+Enter");
         s.idle(20);
         s.shot("terminal-find");
         assert!(some_text(&s, "13 of 14") && some_text(&s, "378"));
         // F3 steps as Enter does.
         s.act("key F3");
-        assert_eq!(s.app.terminal.found().unwrap().1, 13);
+        assert_eq!(s.term().found().unwrap().1, 13);
         s.act("key ctrl+a");
         s.act("text ZZZ");
         s.idle(3);
@@ -10116,7 +10125,7 @@ mod journeys {
         s.idle(10);
         s.shot("terminal-find-none");
         s.act("key Escape");
-        assert!(s.app.terminal.found().is_none(), "Escape closes the bar");
+        assert!(s.term().found().is_none(), "Escape closes the bar");
         s.act("text echo back-in-shell");
         s.act("key enter");
         wait_until(&mut s, "the shell has the keyboard again", 10, |s| some_text(s, "back-in-shell"));
@@ -10124,14 +10133,14 @@ mod journeys {
         // In a full-screen program the keys are its own.
         s.act("text seq 1 400 | LESSHISTFILE=- less");
         s.act("key enter");
-        let top = |s: &Sim| s.app.terminal.text().lines().next().unwrap_or_default().to_string();
-        wait_until(&mut s, "less", 10, |s| s.app.terminal.pty().is_some_and(|p| p.shared.term().screen.alt()) && top(s) == "1");
+        let top = |s: &Sim| s.term().text().lines().next().unwrap_or_default().to_string();
+        wait_until(&mut s, "less", 10, |s| s.term().pty().is_some_and(|p| p.shared.term().screen.alt()) && top(s) == "1");
         s.act("key shift+PageUp");
         assert_eq!(screen(&s).0, 0);
         s.act("text f");
         wait_until(&mut s, "less paged", 10, |s| top(s) != "1");
         s.act("text q");
-        wait_until(&mut s, "less gone", 10, |s| s.app.terminal.pty().is_some_and(|p| !p.shared.term().screen.alt()) && idle(s));
+        wait_until(&mut s, "less gone", 10, |s| s.term().pty().is_some_and(|p| !p.shared.term().screen.alt()) && idle(s));
         s.act("key ctrl+Backtick");
         look(&mut s, "after finding");
         report("terminal find", &s);
@@ -10161,9 +10170,9 @@ mod journeys {
         crate::editor::TEST_ENV.with(|e| e.borrow_mut().clear());
         let mut s = Sim::new(&proj, vec2(1280.0, 800.0));
         s.app.cfg.editor = "code".into();
-        let idle = |s: &Sim| s.app.terminal.pty().is_some_and(|p| p.idle());
+        let idle = |s: &Sim| s.term().pty().is_some_and(|p| p.idle());
         s.act("key ctrl+Backtick");
-        wait_until(&mut s, "the prompt", 10, |s| idle(s) && !s.app.terminal.text().trim().is_empty());
+        wait_until(&mut s, "the prompt", 10, |s| idle(s) && !s.term().text().trim().is_empty());
         s.act("text printf 'see https://example.com/docs.\\nerror: src/lib.rs:2:5: oops\\nlook in src\\n\\033]8;;https://maia.example/osc\\033\\\\linked\\033]8;;\\033\\\\ text\\n'");
         s.act("key enter");
         wait_until(&mut s, "the lines", 10, |s| idle(s) && some_text(s, "linked text"));
@@ -10173,11 +10182,11 @@ mod journeys {
         let (x, y) = term_cell(&s, url_row, 10);
         s.act(&format!("move {x:.0} {y:.0}"));
         s.idle(2);
-        assert_eq!(s.app.terminal.hovered(), None, "nothing without Ctrl");
+        assert_eq!(s.term().hovered(), None, "nothing without Ctrl");
         s.act("hold ctrl");
         s.act(&format!("move {x:.0} {y:.0}"));
         s.idle(2);
-        assert_eq!(s.app.terminal.hovered().as_deref(), Some("https://example.com/docs"));
+        assert_eq!(s.term().hovered().as_deref(), Some("https://example.com/docs"));
         s.shot("terminal-link");
         let n = launched().len();
         s.act(&format!("click {x:.0} {y:.0} left ctrl"));
@@ -10186,7 +10195,7 @@ mod journeys {
         // A compiler's path and line: the editor, at the line.
         let (x, y) = term_cell(&s, "error: src/lib.rs:2:5: oops", 12);
         s.act(&format!("move {x:.0} {y:.0}"));
-        wait_until(&mut s, "the path found on disk", 10, |s| s.app.terminal.hovered().as_deref() == Some("src/lib.rs:2:5"));
+        wait_until(&mut s, "the path found on disk", 10, |s| s.term().hovered().as_deref() == Some("src/lib.rs:2:5"));
         let n = launched().len();
         s.act(&format!("click {x:.0} {y:.0} left ctrl"));
         let l = launched();
@@ -10195,11 +10204,11 @@ mod journeys {
         let (x, y) = term_cell(&s, "look in src", 6);
         s.act(&format!("move {x:.0} {y:.0}"));
         s.idle(10);
-        assert_eq!(s.app.terminal.hovered(), None, "\"in\" is no file");
+        assert_eq!(s.term().hovered(), None, "\"in\" is no file");
         // A folder opens in the panel (and the shell, at its prompt, follows).
         let (x, y) = term_cell(&s, "look in src", 9);
         s.act(&format!("move {x:.0} {y:.0}"));
-        wait_until(&mut s, "the folder found", 10, |s| s.app.terminal.hovered().as_deref() == Some("src"));
+        wait_until(&mut s, "the folder found", 10, |s| s.term().hovered().as_deref() == Some("src"));
         s.act(&format!("click {x:.0} {y:.0} left ctrl"));
         s.settle();
         assert_eq!(s.tab().path, proj.join("src"));
@@ -10207,13 +10216,13 @@ mod journeys {
         let (x, y) = term_cell(&s, "linked text", 2);
         s.act(&format!("move {x:.0} {y:.0}"));
         s.idle(2);
-        assert_eq!(s.app.terminal.hovered().as_deref(), Some("linked"));
+        assert_eq!(s.term().hovered().as_deref(), Some("linked"));
         let n = launched().len();
         s.act(&format!("click {x:.0} {y:.0} left ctrl"));
         assert!(launched().get(n).is_some_and(|l| l.contains("\"https://maia.example/osc\"")), "{:?}", launched().last());
         s.act("hold none");
         // ls's names link to their files: one opens selected in its folder.
-        wait_until(&mut s, "the shell in src", 10, |s| idle(s) && s.app.terminal.pty().and_then(|p| p.cwd()) == Some(proj.join("src")));
+        wait_until(&mut s, "the shell in src", 10, |s| idle(s) && s.term().pty().and_then(|p| p.cwd()) == Some(proj.join("src")));
         s.act("text cd .. && ls --hyperlink=always");
         s.act("key enter");
         wait_until(&mut s, "ls", 10, |s| idle(s) && s.texts.iter().any(|(_, t)| t.starts_with("nums.txt")));
@@ -10221,7 +10230,7 @@ mod journeys {
         let (x, y) = term_cell(&s, &row, 1);
         s.act("hold ctrl");
         s.act(&format!("move {x:.0} {y:.0}"));
-        wait_until(&mut s, "ls's link", 10, |s| s.app.terminal.hovered().as_deref() == Some("nums.txt"));
+        wait_until(&mut s, "ls's link", 10, |s| s.term().hovered().as_deref() == Some("nums.txt"));
         s.act(&format!("click {x:.0} {y:.0} left ctrl"));
         s.act("hold none");
         s.settle();
@@ -10231,17 +10240,17 @@ mod journeys {
         s.idle(30);
         let (x, y) = term_cell(&s, url_row, 12);
         s.act(&format!("dclick {x:.0} {y:.0}"));
-        assert_eq!(s.app.terminal.selection().as_deref(), Some("https://example.com/docs"), "without the full stop");
+        assert_eq!(s.term().selection().as_deref(), Some("https://example.com/docs"), "without the full stop");
         s.idle(30);
         s.act(&format!("tclick {x:.0} {y:.0}"));
-        assert_eq!(s.app.terminal.selection().as_deref(), Some(url_row));
+        assert_eq!(s.term().selection().as_deref(), Some(url_row));
         s.act("key ctrl+shift+c");
         assert_eq!(s.copied.last().map(String::as_str), Some(url_row));
         // less hears the wheel.
         s.act("text clear; LESSHISTFILE=- less --mouse nums.txt");
         s.act("key enter");
-        let mode = |s: &Sim| s.app.terminal.pty().map(|p| p.shared.term().screen.mouse);
-        let top = |s: &Sim| s.app.terminal.text().lines().next().unwrap_or_default().to_string();
+        let mode = |s: &Sim| s.term().pty().map(|p| p.shared.term().screen.mouse);
+        let top = |s: &Sim| s.term().text().lines().next().unwrap_or_default().to_string();
         // less 710 asks for drags too (1002) after clicks (1000); older ones clicks alone.
         wait_until(&mut s, "less with the mouse", 10, |s| matches!(mode(s), Some(crate::vt::Track::Click | crate::vt::Track::Drag)) && top(s) == "1");
         s.idle(3);
@@ -10267,7 +10276,7 @@ mod journeys {
         s.act("hold shift");
         s.act(&format!("drag {:.0} {:.0} {:.0} {:.0} left shift", eight.left() + 1.0, eight.center().y, eight.right() + 30.0, eight.center().y));
         s.act("hold none");
-        assert_eq!(s.app.terminal.selection().as_deref(), Some("8"));
+        assert_eq!(s.term().selection().as_deref(), Some("8"));
         s.idle(10);
         s.shot("terminal-vim-mouse");
         s.act("text :q!");
@@ -15912,7 +15921,8 @@ mod journeys {
         let r = row(&s, "wide.png");
         s.act(&format!("click {:.0} {:.0}", r.center().x, r.center().y));
         s.shot("picker-open");
-        s.click_text("Upload");
+        // (The window says "Upload" too, as its title.)
+        click_control(&mut s, "picker accept");
         assert_eq!(done(&s).map(|a| (a.response, a.uris, a.filter)), Some((0, vec![uri(&pics.join("wide.png"))], Some(0))));
         // Several, by Ctrl+click, answered by Enter; the filter switched to text first.
         let pick = Pick { multiple: true, filters: vec![images.clone(), texts.clone()], ..Default::default() };
@@ -16095,6 +16105,493 @@ mod journeys {
         assert_eq!(std::fs::read_to_string(&conf).unwrap(), theirs, "KDE's dialog again");
         assert!(!crate::portal::Places::user().portal_file().exists());
         report("picker options", &s);
+    }
+
+    /// A terminal for each split panel that wants one: the button on a panel's status bar
+    /// opens one under that panel's files alone, above its bar; each follows its own panel;
+    /// bash and zsh by name from the button's menu; one in every panel at once when Options
+    /// says so, new splits too; a panel's shells go when it does, and go along when its only
+    /// tab moves out of it.
+    #[test]
+    fn terminals_for_each_panel() {
+        if !sandboxed() {
+            return;
+        }
+        let home = fixture("panel-terminals");
+        let (docs, music) = (home.join("Documents"), home.join("Music"));
+        let mut s = Sim::new(&docs, vec2(1280.0, 800.0));
+        s.cmd(SplitRight);
+        s.settle();
+        go(&mut s, &music);
+        let mut ids = vec![];
+        s.app.tree.leaves(&mut ids);
+        let (left, right) = (ids[0], ids[1]);
+        assert_eq!(s.app.active, right);
+        let term = |s: &Sim, id: u64| s.app.panels[&id].term.shells.len();
+        let cwd = |s: &Sim, id: u64| s.app.panels[&id].term.pty().and_then(|p| p.cwd());
+        let ready = |s: &mut Sim, id: u64| wait_until(s, "the prompt", 10, |s| s.app.panels[&id].term.pty().is_some_and(|p| p.idle()) && !s.app.panels[&id].term.text().trim().is_empty());
+        let button = |s: &Sim, id: u64| -> Rect {
+            let pr = s.app.panels[&id].rect;
+            *controls_named("terminal button").iter().find(|r| pr.contains(r.center())).unwrap_or_else(|| s.fail("the panel has a terminal button"))
+        };
+        assert_eq!(controls_named("terminal button").len(), 2, "one on each status bar");
+        // The left panel's, clicked while the right one has the keyboard.
+        let b = button(&s, left);
+        s.act(&format!("click {:.0} {:.0}", b.center().x, b.center().y));
+        s.idle(20);
+        assert_eq!((term(&s, left), term(&s, right)), (1, 0), "that panel's alone");
+        assert!(s.app.active == left && s.term().focused, "and it has the keyboard");
+        ready(&mut s, left);
+        assert_eq!(cwd(&s, left), Some(docs.clone()));
+        let (l, r) = (s.app.panels[&left].list_rect, s.app.panels[&right].list_rect);
+        assert!(l.bottom() < r.bottom() - 100.0, "under the left files only: {l:?} {r:?}");
+        assert!(button(&s, left).top() > l.bottom() + 100.0, "the bar stays under the terminal");
+        s.act("text echo in-the-left");
+        s.act("key enter");
+        wait_until(&mut s, "the echo", 10, |s| some_text(s, "in-the-left"));
+        look(&mut s, "one of two terminals");
+        s.shot("panel-terminal-one");
+        // The right one's own, with zsh by name from the menu when there is one.
+        let zsh = crate::terminal::shells().contains(&"zsh");
+        let b = button(&s, right);
+        s.act(&format!("click {:.0} {:.0} right", b.center().x, b.center().y));
+        s.idle(3);
+        s.shot("panel-terminal-menu");
+        look(&mut s, "the terminal button's menu");
+        s.click_text(if zsh { "New zsh" } else { "New bash" });
+        s.idle(20);
+        assert_eq!((term(&s, left), term(&s, right)), (1, 1));
+        ready(&mut s, right);
+        let exe = |s: &Sim, id: u64| s.app.panels[&id].term.pty().and_then(|p| p.pid()).and_then(|p| std::fs::read_link(format!("/proc/{p}/exe")).ok()).map(|e| e.file_name().unwrap().to_string_lossy().into_owned()).unwrap_or_default();
+        assert!(exe(&s, right).starts_with(if zsh { "zsh" } else { "bash" }), "{}", exe(&s, right));
+        assert_eq!(cwd(&s, right), Some(music.clone()));
+        // Each follows its own panel, whichever has the keyboard.
+        let pics = home.join("Pictures");
+        go(&mut s, &pics);
+        wait_until(&mut s, "the right shell in Pictures", 10, |s| cwd(s, right) == Some(pics.clone()));
+        assert_eq!(cwd(&s, left), Some(docs.clone()), "the left one stays with its folder");
+        s.idle(20);
+        s.shot("panel-terminal-both");
+        // Its button closes it, whoever has the keyboard.
+        let b = button(&s, left);
+        s.act(&format!("click {:.0} {:.0}", b.center().x, b.center().y));
+        s.idle(20);
+        assert_eq!((term(&s, left), term(&s, right)), (0, 1));
+        // A program at work in it is asked about first.
+        s.app.focus_panel(right);
+        s.act("key ctrl+Backtick");
+        assert!(s.term().focused);
+        s.act("text sleep 60");
+        s.act("key enter");
+        wait_until(&mut s, "sleep running", 10, |s| s.term().pty().is_some_and(|p| !p.idle()));
+        let b = button(&s, right);
+        s.act(&format!("click {:.0} {:.0}", b.center().x, b.center().y));
+        s.idle(2);
+        assert!(s.popup_open() && term(&s, right) == 1, "asked first");
+        s.click_text("Close");
+        s.idle(20);
+        assert_eq!(term(&s, right), 0);
+        // One in every panel: the key opens and closes them together, a new split has its own.
+        s.app.cfg.terminal_everywhere = true;
+        s.act("key ctrl+Backtick");
+        assert_eq!((term(&s, left), term(&s, right)), (1, 1));
+        s.idle(20);
+        s.cmd(SplitBottom);
+        s.settle();
+        let third = s.app.active;
+        assert_eq!(term(&s, third), 1, "a new split gets one too");
+        assert!(!s.term().focused, "the files keep the keyboard");
+        look(&mut s, "three terminals");
+        s.shot("panel-terminal-three");
+        // The panel closed, its shell is reaped.
+        let pid = s.term().pty().and_then(|p| p.pid()).unwrap();
+        s.cmd(ClosePanel);
+        s.settle();
+        wait_until(&mut s, "its shell reaped", 10, |_| !Path::new(&format!("/proc/{pid}")).exists());
+        s.app.focus_panel(left);
+        s.act("key ctrl+Backtick");
+        s.act("key ctrl+Backtick");
+        assert_eq!((term(&s, left), term(&s, right)), (0, 0), "closed together");
+        s.app.cfg.terminal_everywhere = false;
+        // A panel's only tab moved into the other: its shell goes along.
+        s.act("key ctrl+Backtick");
+        ready(&mut s, left);
+        let pid = s.term().pty().and_then(|p| p.pid()).unwrap();
+        s.app.actions.push(crate::app::Action::MoveTab { from: left, idx: 0, to: right, to_idx: None, side: None, copy: false });
+        s.idle(20);
+        assert_eq!(s.app.panels.len(), 1);
+        assert_eq!(s.term().pty().and_then(|p| p.pid()), Some(pid), "the same shell");
+        // A saved layout remembers which panels had one, and running shells go into it.
+        s.cmd(SplitRight);
+        s.settle();
+        let snap = s.app.layout_snap(&s.app.ctx.clone());
+        assert_eq!(snap.panels.iter().map(|p| p.terminal).collect::<Vec<_>>(), [true, false]);
+        assert!(s.app.apply_layout(&snap));
+        s.idle(20);
+        assert_eq!(s.app.panels.values().filter_map(|p| p.term.pty().and_then(|p| p.pid())).collect::<Vec<_>>(), [pid], "it went on through the layout");
+        // Squeezed small, the files and the bars keep apart.
+        for (w, h) in [(640.0, 480.0), (520.0, 340.0), (1280.0, 800.0)] {
+            s.resize(w, h);
+            s.idle(20);
+            look(&mut s, &format!("terminals at {w}x{h}"));
+        }
+        s.app.panels.values_mut().for_each(|p| p.term.focused = false);
+        report("panel terminals", &s);
+    }
+
+    /// Pitch Black and accents, chosen in Options by mouse: the theme's own accent for each,
+    /// the colours on the window at once, the reset arrow, and the window's buttons away.
+    #[test]
+    fn pitch_black_accents_and_window_buttons() {
+        if !sandboxed() {
+            return;
+        }
+        let home = fixture("oled");
+        let mut s = Sim::new(&home.join("Documents"), vec2(1280.0, 800.0));
+        s.app.cfg.theme = crate::theme::ThemeName::PitchBlack;
+        s.idle(30);
+        assert_eq!(s.app.pal.panel, egui::Color32::BLACK);
+        for v in [ViewDetails, ViewTree, ViewList] {
+            s.cmd(v);
+            s.idle(10);
+            look(&mut s, &format!("pitch black {v:?}"));
+            s.shot(&format!("oled-{v:?}"));
+        }
+        s.cmd(ViewDetails);
+        let accents = |s: &mut Sim| {
+            s.act("key ctrl+Comma");
+            s.settle();
+            s.act("text accent color");
+            s.idle(3);
+            controls_named("accent")
+        };
+        let dots = accents(&mut s);
+        assert_eq!(dots.len(), 8, "the theme's own and seven more");
+        s.shot("oled-options");
+        // Right to left: the last drawn is the theme's own, the one after it red.
+        let own = s.app.pal.accent;
+        let red = dots[6];
+        s.act(&format!("click {:.0} {:.0}", red.center().x, red.center().y));
+        s.idle(3);
+        let picked = s.app.cfg.accent(crate::theme::ThemeName::PitchBlack).unwrap_or_else(|| s.fail("an accent chosen"));
+        assert_eq!(s.app.pal.accent, picked);
+        assert!(s.app.pal.bar.r() > s.app.pal.bar.b(), "the bars follow it: {:?}", s.app.pal.bar);
+        s.act("key Escape");
+        s.idle(20);
+        select_path(&mut s, &home.join("Documents/notes.txt"));
+        s.idle(20);
+        look(&mut s, "pitch black in red");
+        s.shot("oled-red");
+        // Another theme keeps its own.
+        s.app.cfg.theme = crate::theme::ThemeName::Nord;
+        s.idle(30);
+        assert_eq!(s.app.pal.accent, crate::theme::palette(crate::theme::ThemeName::Nord).accent);
+        s.app.cfg.theme = crate::theme::ThemeName::PitchBlack;
+        s.idle(30);
+        assert_eq!(s.app.pal.accent, picked, "and this one its red");
+        accents(&mut s);
+        click_control(&mut s, "reset option");
+        s.idle(3);
+        assert_eq!(s.app.pal.accent, own);
+        s.act("key Escape");
+        // The accents in the theme picker's foot.
+        s.cmd(ChooseTheme);
+        s.idle(20);
+        assert_eq!(controls_named("accent").len(), 8);
+        s.shot("oled-themes");
+        look(&mut s, "the theme picker's accents");
+        s.act("key Escape");
+        s.act("key Escape");
+        // Window buttons, off for a tiling window manager.
+        assert_eq!(controls_named("window button").len(), 3);
+        s.act("key ctrl+Comma");
+        s.settle();
+        s.act("text window buttons");
+        s.idle(3);
+        s.act("key Enter");
+        s.act("key Escape");
+        s.idle(3);
+        assert!(!s.app.cfg.window_buttons && controls_named("window button").is_empty());
+        for (w, h) in [(1280.0, 800.0), (520.0, 340.0)] {
+            s.resize(w, h);
+            for _ in 0..4 {
+                s.cmd(NewTab);
+            }
+            look(&mut s, &format!("no window buttons at {w}"));
+        }
+        s.resize(1280.0, 800.0);
+        s.shot("oled-no-buttons");
+        s.app.cfg.theme = crate::theme::ThemeName::default();
+        report("pitch black", &s);
+    }
+
+    /// Extract To…: the right-click menu offers it, Go To picks the folder or takes the path
+    /// of one to make, a wrong one is refused in place; from inside an archive only what is
+    /// selected goes.
+    #[test]
+    fn extract_to_a_folder_picked() {
+        if !sandboxed() || !crate::archive::available() {
+            return;
+        }
+        let home = fixture("extract-to");
+        let (docs, music) = (home.join("Documents"), home.join("Music"));
+        let src = root().join("packsrc-to");
+        let _ = std::fs::remove_dir_all(&src);
+        std::fs::create_dir_all(src.join("Trip")).unwrap();
+        std::fs::write(src.join("Trip/beach.txt"), "sand and sea").unwrap();
+        std::fs::write(src.join("readme.txt"), "inside the zip").unwrap();
+        let zip = docs.join("photos.zip");
+        crate::archive::create(&zip, &src, &["Trip".into(), "readme.txt".into()]).unwrap();
+        let mut s = Sim::new(&docs, vec2(1280.0, 800.0));
+        s.cmd(ViewDetails);
+        s.settle();
+        select_path(&mut s, &zip);
+        s.idle(2);
+        let r = s.text_rect("photos.zip");
+        s.act(&format!("click {:.0} {:.0} right", r.center().x, r.center().y));
+        s.idle(3);
+        s.shot("extract-menu");
+        s.click_text("Extract To…");
+        s.idle(3);
+        assert!(some_text(&s, "Extract “photos.zip” to…"));
+        s.shot("extract-to");
+        look(&mut s, "extract to");
+        s.act(&format!("text {}/", music.display()));
+        s.act("key Enter");
+        wait_until(&mut s, "unpacked in Music", 10, |_| music.join("photos/Trip/beach.txt").is_file() && music.join("photos/readme.txt").is_file());
+        assert!(!docs.join("photos").exists(), "nothing beside the archive");
+        assert_eq!(s.app.ud.destinations.first(), Some(&music), "offered first next time");
+        // A folder that isn't there yet: typed whole, made.
+        s.cmd(ExtractTo);
+        s.idle(3);
+        s.act(&format!("text {}/unpacked", home.display()));
+        s.act("key ctrl+Enter");
+        wait_until(&mut s, "unpacked in a new folder", 10, |_| home.join("unpacked/photos/readme.txt").is_file());
+        // Nowhere to put it: said in the dialog, which stays.
+        s.cmd(ExtractTo);
+        s.idle(3);
+        s.act(&format!("text {}/no/such/place", home.display()));
+        s.act("key ctrl+Enter");
+        s.idle(3);
+        assert!(s.popup_open() && s.texts.iter().any(|(_, t)| t.starts_with("No folder at")), "refused in place");
+        s.act("key Escape");
+        // Inside it: one file.
+        select_path(&mut s, &zip);
+        s.act("key Enter");
+        wait_until(&mut s, "inside the zip", 10, |s| s.tab().path == zip && s.tab().entries.len() == 2);
+        select_path(&mut s, &zip.join("readme.txt"));
+        s.cmd(ExtractTo);
+        s.idle(3);
+        s.act(&format!("text {}/", music.display()));
+        s.act("key Enter");
+        wait_until(&mut s, "the one file out", 10, |_| music.join("readme.txt").is_file());
+        assert!(!music.join("Trip").exists());
+        report("extract to", &s);
+    }
+
+    /// The Shortcuts page of Options: every command with its keys; one added by pressing it,
+    /// one another command has asked about, one removed, one found by its keys, all of it
+    /// working at once and put back by the reset arrow or all together.
+    #[test]
+    fn shortcuts_changed_in_options() {
+        if !sandboxed() {
+            return;
+        }
+        let home = fixture("shortcuts");
+        let mut s = Sim::new(&home, vec2(1280.0, 800.0));
+        s.cmd(EditShortcuts);
+        s.settle();
+        assert!(some_text(&s, "Go To") && some_text(&s, "Navigate"));
+        s.shot("shortcuts-page");
+        look(&mut s, "the shortcuts page");
+        let bound = |s: &Sim, c: Cmd| -> Vec<String> { s.app.keymap.bindings(c).iter().map(crate::commands::binding_to_string).collect() };
+        // Found by name, given a key by pressing it.
+        s.act("text home");
+        s.idle(3);
+        let add = controls_named("add shortcut")[0];
+        s.act(&format!("click {:.0} {:.0}", add.center().x, add.center().y));
+        s.idle(2);
+        assert!(some_text(&s, "Press keys…"));
+        s.act("key ctrl+alt+h");
+        s.shot("shortcuts-press");
+        s.act("key Enter");
+        s.idle(2);
+        assert_eq!(bound(&s, Home), ["Alt+Home", "Ctrl+Alt+H"]);
+        assert!(s.popup_open(), "back on the page");
+        // One another command has: asked, replaced.
+        let add = controls_named("add shortcut")[0];
+        s.act(&format!("click {:.0} {:.0}", add.center().x, add.center().y));
+        s.act("key ctrl+t");
+        s.act("key Enter");
+        s.idle(2);
+        assert!(some_text(&s, "Replace"));
+        s.click_text("Replace");
+        s.idle(2);
+        assert!(bound(&s, NewTab).is_empty() && bound(&s, Home).contains(&"Ctrl+T".to_string()));
+        s.act("key Escape");
+        s.settle();
+        go(&mut s, &home.join("Documents"));
+        s.act("key ctrl+alt+h");
+        s.settle();
+        assert_eq!(s.tab().path, crate::fsx::home(), "it works at once");
+        // Found by its keys, and taken away with a click.
+        s.cmd(EditShortcuts);
+        s.settle();
+        s.act("text ctrl+alt+h");
+        s.idle(3);
+        assert!(some_text(&s, "Home"), "found by its key");
+        let k = controls_named("shortcut").into_iter().max_by(|a, b| a.right().total_cmp(&b.right())).unwrap();
+        s.act(&format!("click {:.0} {:.0}", k.right() - 6.0, k.center().y));
+        s.idle(2);
+        assert_eq!(bound(&s, Home).len(), 2, "one gone: {:?}", bound(&s, Home));
+        // All of them back.
+        s.act("key Escape");
+        s.cmd(EditShortcuts);
+        s.settle();
+        click_control(&mut s, "option button");
+        s.idle(2);
+        assert_eq!((bound(&s, Home), bound(&s, NewTab)), (vec!["Alt+Home".to_string()], vec!["Ctrl+T".to_string()]));
+        assert!(s.app.cfg.hotkeys.is_empty());
+        s.act("key Escape");
+        s.resize(520.0, 340.0);
+        s.cmd(EditShortcuts);
+        s.settle();
+        look(&mut s, "the shortcuts page, narrow");
+        s.act("key Escape");
+        // Options opens where its search finds options.
+        s.resize(1280.0, 800.0);
+        s.act("key ctrl+Comma");
+        s.settle();
+        s.act("text spacing");
+        s.idle(3);
+        assert!(s.texts.iter().any(|(_, t)| t.contains("Spacing")));
+        report("shortcuts", &s);
+    }
+
+    /// The cheatsheet stays beside the files while they are browsed: F1 docks it, the list
+    /// keeps the keyboard, the wheel over it scrolls it, a changed key shows changed, Ctrl
+    /// held lights its own, the terminal's come first in a terminal, F1 puts it away.
+    #[test]
+    fn cheatsheet_beside_the_files() {
+        if !sandboxed() {
+            return;
+        }
+        let home = fixture("cheatsheet");
+        let mut s = Sim::new(&home, vec2(1280.0, 800.0));
+        s.cmd(ViewDetails);
+        s.settle();
+        let before = s.app.panels[&s.app.active].list_rect.right();
+        s.act("key F1");
+        s.idle(20);
+        assert!(s.app.cheatsheet && !s.popup_open(), "no dialog");
+        let list = s.app.panels[&s.app.active].list_rect;
+        assert!(list.right() < before - 250.0, "docked beside the files, not over them");
+        assert!(some_text(&s, "Shortcuts") && some_text(&s, "Go To"));
+        s.shot("cheatsheet");
+        look(&mut s, "the cheatsheet");
+        // Browsing goes on.
+        select_path(&mut s, &home.join("Documents"));
+        s.act("key Enter");
+        s.settle();
+        assert_eq!(s.tab().path, home.join("Documents"));
+        s.act("text rep");
+        s.settle();
+        assert_eq!(s.tab().filter, "rep", "typing filters the list");
+        s.act("key Escape");
+        s.act("key Escape");
+        s.act("key Backspace");
+        s.settle();
+        assert_eq!(s.tab().path, home);
+        // Scrolled to the end by the wheel.
+        for _ in 0..30 {
+            s.act("scroll 1200 500 -12");
+        }
+        s.idle(20);
+        assert!(some_text(&s, "Quit"));
+        for _ in 0..30 {
+            s.act("scroll 1200 500 12");
+        }
+        s.act("hold ctrl");
+        s.idle(10);
+        s.shot("cheatsheet-ctrl");
+        s.act("hold none");
+        s.app.cfg.hotkeys.insert("goto".into(), vec!["Ctrl+Shift+9".into()]);
+        s.app.set_config_changed();
+        s.idle(20);
+        assert!(some_text(&s, "9"), "the key it has now");
+        s.act("key ctrl+Backtick");
+        s.idle(20);
+        assert!(some_text(&s, "IN THE TERMINAL") || some_text(&s, "In the terminal"));
+        look(&mut s, "the cheatsheet and a terminal");
+        s.shot("cheatsheet-terminal");
+        s.act("key ctrl+Backtick");
+        // No room to spare: the files keep the window.
+        s.resize(560.0, 600.0);
+        s.idle(20);
+        assert!(!some_text(&s, "Shortcuts"));
+        s.resize(1280.0, 800.0);
+        s.idle(20);
+        s.act("key F1");
+        s.idle(20);
+        assert!(!s.app.cheatsheet && s.app.panels[&s.app.active].list_rect.right() == before);
+        report("cheatsheet", &s);
+    }
+
+    /// Windows made for other apps: the Open dialog and a folder one asked to show have the
+    /// sidebar, the path and the list and no tabs, menus or terminal; what would open a tab
+    /// goes there instead; Ctrl+W closes them.
+    #[test]
+    fn windows_for_other_apps_are_lean() {
+        if !sandboxed() {
+            return;
+        }
+        let home = fixture("lean");
+        let docs = home.join("Documents");
+        for dialog in [true, false] {
+            let mut s = Sim::new(&docs, vec2(980.0, 640.0));
+            if dialog {
+                s.app.picker = Some(Box::new(crate::picker::Picker::new(crate::portal::Pick { title: "Open a project".into(), ..Default::default() })));
+            } else {
+                s.app.simple = true;
+                s.app.show_selected(vec![docs.join("notes.txt"), docs.join("report.md")]);
+            }
+            s.settle();
+            s.idle(20);
+            if !dialog {
+                assert_eq!(s.tab().selected.len(), 2, "what was asked for is selected");
+            }
+            for what in ["terminal button", "tab list", "panel menu", "bookmark"] {
+                assert!(controls_named(what).is_empty(), "{what}");
+            }
+            assert!(some_text(&s, if dialog { "Open a project" } else { "Documents" }));
+            assert!(s.app.sidebar && some_text(&s, "report.md"));
+            look(&mut s, "a lean window");
+            s.shot(if dialog { "lean-dialog" } else { "lean-folder" });
+            for c in [NewTab, SplitRight, TerminalPanel, Cheatsheet, OpenInNewTab] {
+                s.cmd(c);
+            }
+            s.idle(3);
+            assert!(s.app.panels.len() == 1 && s.app.panels[&s.app.active].tabs.len() == 1 && s.term().shells.is_empty());
+            // A right click offers nothing it doesn't do.
+            let r = s.text_rect("report.md");
+            s.act(&format!("click {:.0} {:.0} right", r.center().x, r.center().y));
+            s.idle(3);
+            assert!(!some_text(&s, "Add to Shelf"));
+            look(&mut s, "a lean window's menu");
+            s.act("key Escape");
+            // Ctrl+click on a place: there, not in a tab.
+            let active = s.app.active;
+            s.app.actions.push(crate::app::Action::NewTab { panel: active, path: home.join("Music"), select: None, focus: true });
+            s.settle();
+            assert_eq!((s.tab().path.clone(), s.app.panels[&active].tabs.len()), (home.join("Music"), 1));
+            for (w, h) in [(520.0, 340.0), (1280.0, 800.0)] {
+                s.resize(w, h);
+                look(&mut s, &format!("a lean window at {w}"));
+            }
+            s.act("key ctrl+w");
+            assert!(s.app.quit, "closed");
+            report(if dialog { "lean dialog" } else { "lean folder" }, &s);
+        }
     }
 
     #[test]
@@ -16444,9 +16941,9 @@ mod journeys {
         s.act("key Tab");
         s.settle();
         assert_eq!(s.tab().path, a);
-        let idle = |s: &Sim| s.app.terminal.pty().is_some_and(|p| p.idle());
+        let idle = |s: &Sim| s.term().pty().is_some_and(|p| p.idle());
         s.act("key ctrl+Backtick");
-        wait_until(&mut s, "the prompt", 10, |s| idle(s) && !s.app.terminal.text().trim().is_empty());
+        wait_until(&mut s, "the prompt", 10, |s| idle(s) && !s.term().text().trim().is_empty());
         // The files take the keyboard back; the preview's editor gets the typing, not the shell.
         let row_in = |s: &Sim, name: &str, panel: u64| {
             let list = s.app.panels[&panel].list_rect;
@@ -16455,7 +16952,7 @@ mod journeys {
         let pa = s.app.active;
         let r = row_in(&s, "notes.txt", pa);
         s.act(&format!("click {:.0} {:.0}", r.center().x, r.center().y));
-        assert!(!s.app.terminal.focused, "the click took the keyboard");
+        assert!(!s.term().focused, "the click took the keyboard");
         s.cmd(ToggleInspector);
         wait_until(&mut s, "notes shown", 10, |s| inspector(s).text_lines().is_some_and(|l| l.0.len() == 400));
         s.act("key shift+F4");
@@ -16463,7 +16960,7 @@ mod journeys {
         s.act("text Edited: ");
         s.act("key ctrl+s");
         wait_until(&mut s, "saved", 5, |_| std::fs::read_to_string(a.join("notes.txt")).unwrap().starts_with("Edited: line of notes\n"));
-        assert!(!s.app.terminal.text().contains("Edited"), "the shell got none of it");
+        assert!(!s.term().text().contains("Edited"), "the shell got none of it");
         assert_eq!(crate::tags::read(&a.join("notes.txt")), vec!["Red".to_string()], "saving kept the tag");
         s.idle(10);
         s.shot("together-edit-and-terminal");
@@ -16475,10 +16972,10 @@ mod journeys {
         s.act("key escape");
         // The shell sees the edit and makes a file; the panel shows it.
         s.act("key ctrl+Backtick");
-        assert!(s.app.terminal.focused, "the key gives the shell the keyboard");
+        assert!(s.term().focused, "the key gives the shell the keyboard");
         s.act("text head -1 notes.txt; echo made > shell.txt");
         s.act("key enter");
-        wait_until(&mut s, "the shell read the edit", 10, |s| s.app.terminal.text().lines().any(|l| l.trim() == "Edited: line of notes"));
+        wait_until(&mut s, "the shell read the edit", 10, |s| s.term().text().lines().any(|l| l.trim() == "Edited: line of notes"));
         wait_until(&mut s, "the panel shows its file", 10, |s| s.tab().entries.iter().any(|e| e.name == "shell.txt"));
         // Compare and sync to the other panel: everything copied, tag and date kept.
         let r = row_in(&s, "shell.txt", pa);
@@ -16550,7 +17047,7 @@ mod journeys {
         s.act("key ctrl+Backtick");
         s.act("text exit");
         s.act("key enter");
-        wait_until(&mut s, "the pane closed", 10, |s| s.app.terminal.pty().is_none());
+        wait_until(&mut s, "the pane closed", 10, |s| s.term().pty().is_none());
         look(&mut s, "after everything together");
         report("new_features_together", &s);
     }

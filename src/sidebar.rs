@@ -276,9 +276,11 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!m));
     }
     let mut hui = ui.new_child(egui::UiBuilder::new().max_rect(hdr.shrink2(vec2(8.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    let r = crate::ui::glyph_button(&mut hui, Glyph::Menu, "", true, &pal);
-    if crate::ui::cmd_tip(r, None, crate::commands::Cmd::MainMenu, &app.keymap, &pal).clicked() {
-        app.popup = if matches!(app.popup, Popup::MainMenu) { Popup::None } else { Popup::MainMenu };
+    if !app.lean() {
+        let r = crate::ui::glyph_button(&mut hui, Glyph::Menu, "", true, &pal);
+        if crate::ui::cmd_tip(r, None, crate::commands::Cmd::MainMenu, &app.keymap, &pal).clicked() {
+            app.popup = if matches!(app.popup, Popup::MainMenu) { Popup::None } else { Popup::MainMenu };
+        }
     }
     hui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let r = crate::ui::glyph_button(ui, Glyph::CollapseLeft, "", true, &pal);

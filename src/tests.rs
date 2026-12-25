@@ -4119,9 +4119,16 @@ fn every_option_has_one_section() {
         Opt::CustomActions => 63,
         Opt::CheckCopies => 64,
         Opt::Picker => 65,
+        Opt::Accent => 66,
+        Opt::WindowButtons => 67,
+        Opt::TerminalShell => 68,
+        Opt::TerminalEverywhere => 69,
+        Opt::AppsWindow => 70,
+        Opt::CheatsheetOn => 71,
+        Opt::ResetKeys => 72,
     };
-    let numbered: Vec<usize> = (0..59).chain([61, 62, 63, 64, 65]).collect();
-    let mut seen = vec![0; 66];
+    let numbered: Vec<usize> = (0..59).chain(61..73).collect();
+    let mut seen = vec![0; 73];
     for o in OPTS {
         seen[index(o.0)] += 1;
     }
@@ -4169,6 +4176,11 @@ fn option_search_spans_sections() {
         ("open and save dialog", Opt::Picker),
         ("search by meaning", Opt::Meaning),
         ("reuse the open window", Opt::SingleInstance),
+        ("multiple windows", Opt::SingleInstance),
+        ("accent", Opt::Accent),
+        ("tiling", Opt::WindowButtons),
+        ("cheatsheet", Opt::CheatsheetOn),
+        ("shell", Opt::TerminalShell),
         ("show github pictures", Opt::GitPictures),
         ("ignored", Opt::IgnoredFiles),
         ("hidden", Opt::ShowHidden),
@@ -14979,4 +14991,103 @@ fn whats_new_lights_drift_and_slide_with_the_pages() {
     };
     let (first, last) = (frame(&a, 6.0, -0.15), frame(&a, 6.0, 0.15));
     assert!(middle(&last) > middle(&first) + 10.0, "the last page's lights stand further right: {} against {}", middle(&last), middle(&first));
+}
+
+// ---------------------------------------------------------------- accents, Pitch Black
+
+/// Any accent leaves every theme readable: text on the selection and on a main button,
+/// and the list, its text and its code untouched.
+#[test]
+fn an_accent_of_your_own_reads_in_every_theme() {
+    use crate::theme::{ThemeName, palette, palette_with};
+    use egui::Color32;
+    let c = Color32::from_rgb;
+    for t in ThemeName::ALL {
+        let own = palette(t);
+        assert_eq!(palette_with(t, Some(own.accent)).selected, own.selected, "{}: its own accent changes nothing", t.label());
+        for a in [c(0xe5, 0x48, 0x4d), c(0xf7, 0xe0, 0x2f), c(0x00, 0xff, 0x66), c(0x20, 0x20, 0xff), c(0xff, 0xff, 0xff), c(0, 0, 0), c(0x80, 0x80, 0x80)] {
+            let p = palette_with(t, Some(a));
+            assert_eq!((p.accent, p.panel, p.text), (a, own.panel, own.text), "{}", t.label());
+            assert_eq!(p.syntax, own.syntax);
+            let r = contrast(p.on_sel(), p.selected);
+            assert!(r >= 4.5, "{} with {a:?}: text on the selection {r:.2}", t.label());
+        }
+    }
+}
+
+/// Pitch Black: the list, the canvas and the previews are pixels that are off, one row in
+/// two is a step from it, rules can be seen, and the bars are a trace of the accent that
+/// follows it.
+#[test]
+fn pitch_black_is_black_with_a_trace_of_the_accent() {
+    use crate::theme::{ThemeName, luminance, over, palette, palette_with};
+    use egui::Color32;
+    let p = palette(ThemeName::PitchBlack);
+    assert!(p.oled() && p.dark);
+    assert_eq!((p.panel, p.bg, p.canvas), (Color32::BLACK, Color32::BLACK, Color32::BLACK));
+    assert_ne!(crate::listing::stripe(&p), Color32::BLACK);
+    assert_eq!(crate::listing::stripe(&p).a(), 255, "a colour, not a veil");
+    assert!(luminance(p.alt) < 0.008, "only slightly off black");
+    // What a rule looks like on black, and on the bars.
+    assert!(contrast(over(p.hairline, Color32::BLACK), Color32::BLACK) >= 1.3, "rules on black");
+    assert!(contrast(p.border, p.bar) >= 1.3, "borders on the bars");
+    for a in [Color32::from_rgb(0xe5, 0x48, 0x4d), Color32::from_rgb(0x3f, 0xb9, 0x6b), Color32::from_rgb(0x3b, 0x82, 0xf6)] {
+        let p = palette_with(ThemeName::PitchBlack, Some(a));
+        assert_eq!((p.bar, p.chrome), (p.sidebar, p.sidebar), "the bars and the sidebar are one colour");
+        assert!(luminance(p.bar) > 0.0 && luminance(p.bar) < 0.012, "very dark: {:?}", p.bar);
+        let top = |c: Color32| [c.r(), c.g(), c.b()].iter().enumerate().max_by_key(|x| x.1).map(|x| x.0);
+        assert_eq!(top(p.bar), top(a), "of the accent's hue");
+        assert!(contrast(p.text_dim, p.bar) >= 4.5);
+    }
+    assert!(ThemeName::ALL.iter().filter(|t| palette(**t).oled()).count() == 1, "the other themes' bars are their list's colour");
+}
+
+/// Accents are kept by theme, as text in the config file, and one that can't be read is
+/// the theme's own.
+#[test]
+fn accents_are_kept_for_each_theme() {
+    use crate::config::{Config, parse_hex};
+    use crate::theme::ThemeName;
+    use egui::Color32;
+    let mut c = Config::default();
+    let red = Color32::from_rgb(0xe5, 0x48, 0x4d);
+    c.set_accent(ThemeName::Nord, Some(red));
+    assert_eq!((c.accent(ThemeName::Nord), c.accent(ThemeName::Midnight)), (Some(red), None));
+    let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+    assert_eq!(back.accents.get("Nord").map(String::as_str), Some("#e5484d"));
+    assert_eq!(back.accent(ThemeName::Nord), Some(red));
+    c.set_accent(ThemeName::Nord, None);
+    assert!(c.accents.is_empty());
+    for bad in ["", "#12345", "#12345g", "e5484d", "#ééé"] {
+        assert_eq!(parse_hex(bad), None, "{bad:?}");
+    }
+}
+
+// ---------------------------------------------------------------- other apps' windows
+
+/// "Show in folder" for things in several folders: a window for each folder, with what
+/// was asked for in it.
+#[test]
+fn shown_items_are_gathered_by_folder() {
+    let d = tmpdir("byfolder");
+    for f in ["a/1.txt", "a/2.txt", "b/3.txt"] {
+        touch(&d.join(f), "x");
+    }
+    let p = |s: &str| d.join(s);
+    let got = crate::fm1::by_folder(&[p("a/1.txt"), p("b/3.txt"), p("gone"), p("a/2.txt")]);
+    assert_eq!(got, vec![vec![p("a/1.txt"), p("a/2.txt")], vec![p("b/3.txt")]]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A window made for another app keeps to one folder: what opens tabs, panels, terminals
+/// and the like does nothing there, and everything about files still does.
+#[test]
+fn a_lean_window_leaves_out_tabs_and_panels() {
+    use crate::commands::{Cmd, lean};
+    for c in [Cmd::NewTab, Cmd::SplitRight, Cmd::TerminalPanel, Cmd::OpenInNewTab, Cmd::SaveLayout, Cmd::Cheatsheet, Cmd::AddToShelf, Cmd::MainMenu] {
+        assert!(!lean(c), "{}", c.info().title);
+    }
+    for c in [Cmd::GoTo, Cmd::Up, Cmd::NewFolder, Cmd::Rename, Cmd::ToggleHidden, Cmd::ViewList, Cmd::ToggleSidebar, Cmd::ToggleInspector, Cmd::Copy, Cmd::Quit, Cmd::OpenInNewWindow] {
+        assert!(lean(c), "{}", c.info().title);
+    }
 }

@@ -240,6 +240,19 @@ pub struct Config {
     /// Days an item stays in the trash before it goes for good (0: it stays).
     pub trash_days: u32,
     pub cross_filesystems: bool,
+    /// The shell terminals run: a name (bash, zsh, fish) or a program's path; empty is the
+    /// login shell.
+    pub terminal_shell: String,
+    /// Accents chosen in place of a theme's own ("#rrggbb"), by the theme's name.
+    pub accents: BTreeMap<String, String>,
+    /// Minimize, maximize and close in the title bar (off: a tiling window manager's keys
+    /// do it).
+    pub window_buttons: bool,
+    /// Folders other apps open ("Show in folder", a click on a folder in a launcher) get a
+    /// small window of their own, not a tab in the open one.
+    pub apps_own_window: bool,
+    /// The terminal's key and button open one in every split panel, not just one.
+    pub terminal_everywhere: bool,
     // Hotkeys: command id -> bindings (overrides defaults when present).
     pub hotkeys: BTreeMap<String, Vec<String>>,
     pub custom_actions: Vec<CustomAction>,
@@ -312,6 +325,11 @@ impl Default for Config {
             git_ignored: IgnoredFiles::Dim,
             trash_days: 0,
             cross_filesystems: false,
+            terminal_shell: String::new(),
+            terminal_everywhere: false,
+            accents: BTreeMap::new(),
+            window_buttons: true,
+            apps_own_window: true,
             hotkeys: BTreeMap::new(),
             custom_actions: vec![CustomAction {
                 name: "Make executable".into(),
@@ -573,6 +591,7 @@ pub struct PanelSnap {
     pub tabs: Vec<TabSnap>,
     pub active: usize,
     pub inspector: bool,
+    pub terminal: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -593,6 +612,7 @@ pub struct Session {
     pub sidebar: bool,
     pub sidebar_width: f32,
     pub terminal_height: f32,
+    pub cheatsheet: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -749,6 +769,21 @@ pub fn load_config() -> Config {
     cfg
 }
 
+/// The settings as another window has just written them; None when the file can't be read
+/// (being edited by hand, say), where `load_config` would fall back to the defaults.
+pub fn reload_config() -> Option<Config> {
+    let mut cfg: Config = serde_json::from_slice(&std::fs::read(config_path()).ok()?).ok()?;
+    migrate(&mut cfg);
+    Some(cfg)
+}
+
+/// "#rrggbb" as a colour.
+pub fn parse_hex(s: &str) -> Option<egui::Color32> {
+    let h = s.trim().strip_prefix('#').filter(|h| h.len() == 6 && h.is_ascii())?;
+    let c = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok();
+    Some(egui::Color32::from_rgb(c(0)?, c(2)?, c(4)?))
+}
+
 /// Settings written by an older Maia, brought up to this one. Before version 2 the
 /// default date pattern was written out like a choice; left as it was, it gives way to
 /// the relative dates that are now the default. A pattern chosen on purpose stays.
@@ -770,6 +805,17 @@ pub fn mtime(p: &Path) -> Option<std::time::SystemTime> {
 }
 
 impl Config {
+    /// The accent chosen for a theme in place of its own.
+    pub fn accent(&self, t: ThemeName) -> Option<egui::Color32> {
+        self.accents.get(t.label()).and_then(|s| parse_hex(s))
+    }
+    /// Choose a theme's accent; None gives it its own back.
+    pub fn set_accent(&mut self, t: ThemeName, c: Option<egui::Color32>) {
+        match c {
+            Some(c) => self.accents.insert(t.label().to_string(), format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())),
+            None => self.accents.remove(t.label()),
+        };
+    }
     pub fn track_recents(&self) -> bool {
         self.recents_store != RecentsStore::Off
     }

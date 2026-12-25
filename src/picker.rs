@@ -563,7 +563,7 @@ pub fn keys(app: &mut App, ctx: &egui::Context) {
         });
         return;
     }
-    let busy = !matches!(app.popup, crate::popups::Popup::None) || app.hints.is_some() || app.terminal.focused;
+    let busy = !matches!(app.popup, crate::popups::Popup::None) || app.hints.is_some();
     if busy {
         return;
     }

@@ -1,8 +1,9 @@
-//! The terminal pane: your shells on pseudo-terminals, docked under the panels, the one
-//! shown going to the folder shown whenever it waits at its prompt. A thread for each
-//! reads what its shell writes and puts it through the emulator (`vt`), so the UI only
-//! draws the screen it leaves. Closing a shell hangs it up and reaps it, closing the
-//! pane all of them: nothing runs while it is closed.
+//! The terminal panes: your shells on pseudo-terminals, one pane for each panel that
+//! wants one, between its files and its status bar, the shell shown going to the folder
+//! its panel shows whenever it waits at its prompt. A thread for each reads what its shell
+//! writes and puts it through the emulator (`vt`), so the UI only draws the screen it
+//! leaves. Closing a shell hangs it up and reaps it, closing the pane all of them: nothing
+//! runs while it is closed.
 
 use std::io::Write as _;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -20,7 +21,7 @@ use crate::findbar::{Finder, Out};
 use crate::theme::{Glyph, Palette, paint_glyph};
 use crate::vt::{self, Cell, Term};
 
-/// The gap above the pane (as between split panels) and its header's height.
+/// The pane's header, and its least and first heights.
 const HEADER_H: f32 = 30.0;
 const MIN_H: f32 = 90.0;
 const DEFAULT_H: f32 = 240.0;
@@ -280,7 +281,7 @@ enum Open {
     Path(PathBuf, bool, Option<u32>),
 }
 
-/// The pane in the window.
+/// The pane in a panel.
 pub struct Pane {
     pub shells: Vec<Shell>,
     /// The shell shown.
@@ -369,6 +370,23 @@ impl Pane {
         Some(self.pty()?.shared.term().screen.text(span.0, span.1))
     }
 
+    /// Take over another pane's shells, whose panel went: as they were in a pane with none
+    /// of its own, else as tabs after its own.
+    pub fn adopt(&mut self, mut other: Pane) {
+        if self.shells.is_empty() {
+            *self = other;
+            self.focused = false;
+            return;
+        }
+        for mut s in other.shells.drain(..) {
+            s.pty.shared.shown.store(false, Ordering::Release);
+            s.pty.resize(self.size.0, self.size.1);
+            (s.sel, s.id) = (None, self.next_id);
+            self.next_id += 1;
+            self.shells.push(s);
+        }
+    }
+
     /// Show shell `i`, the one before it hidden: its output stops asking for repaints.
     fn show(&mut self, i: usize, seen: &Path) {
         if let Some(old) = self.shells.get(self.cur) {
@@ -392,33 +410,127 @@ fn place(t: &crate::tab::Tab) -> Option<PathBuf> {
     (real && !p.ancestors().any(crate::trashcan::is_trash_files) && !crate::fsx::is_virtual_fs(p) && p.is_dir()).then(|| p.clone())
 }
 
-/// Ctrl+`: open the pane, give it the keyboard, or (when it has it) close it.
+/// The shells that can be asked for by name, those installed.
+pub fn shells() -> Vec<&'static str> {
+    ["bash", "zsh", "fish"].into_iter().filter(|n| crate::media::have(n)).collect()
+}
+
+/// The program a new terminal runs: the shell asked for, else the one chosen in Options,
+/// else the login shell. Err names one that isn't installed.
+fn program(app: &App, shell: Option<&str>) -> Result<PathBuf, String> {
+    let want = shell.unwrap_or(app.cfg.terminal_shell.trim());
+    if want.is_empty() {
+        return Ok(std::env::var_os("SHELL").filter(|s| !s.is_empty()).map_or_else(|| "/bin/sh".into(), PathBuf::from));
+    }
+    if want.starts_with('/') || crate::media::have(want) { Ok(want.into()) } else { Err(format!("{want} isn't installed")) }
+}
+
+/// Every panel gets a terminal or loses it together, as Options may ask.
+fn everywhere(app: &App) -> bool {
+    app.cfg.terminal_everywhere && app.panels.len() > 1
+}
+
+/// Ctrl+`: open the active panel's pane, give it the keyboard, or (when it has it) close it.
 pub fn toggle(app: &mut App) {
-    if app.terminal.shells.is_empty() {
-        new_shell(app);
-    } else if !app.terminal.focused {
-        app.terminal.focused = true;
+    let id = app.active;
+    let Some(t) = app.panels.get_mut(&id).map(|p| &mut p.term) else { return };
+    if t.shells.is_empty() {
+        if everywhere(app) {
+            open_all(app);
+        } else {
+            new_shell(app, id, None);
+        }
+    } else if !t.focused {
+        t.focused = true;
+    } else if everywhere(app) {
+        close_all(app);
     } else {
-        close(app);
+        close(app, id);
     }
 }
 
-/// Another shell, in the folder the active panel shows, shown after the one that was.
-pub fn new_shell(app: &mut App) {
-    let t = app.panel().tab();
+/// The status bar's button: the panel's pane comes or goes, whoever has the keyboard. One
+/// with a program at work asks first.
+pub fn press(app: &mut App, id: u64) {
+    app.focus_panel(id);
+    let ids: Vec<u64> = if everywhere(app) { app.panels.keys().copied().collect() } else { vec![id] };
+    if app.panels.get(&id).is_none_or(|p| p.term.shells.is_empty()) {
+        if everywhere(app) {
+            open_all(app);
+        } else {
+            new_shell(app, id, None);
+        }
+        return;
+    }
+    let busy = app.panels.iter().filter(|(k, _)| ids.contains(k)).flat_map(|(_, p)| &p.term.shells).filter(|s| !s.pty.idle()).count();
+    let shut = move |app: &mut App| ids.iter().for_each(|&i| close(app, i));
+    if busy == 0 {
+        return shut(app);
+    }
+    let msg = if busy == 1 { "A program is still running in this terminal. Close it anyway?".to_string() } else { format!("{busy} programs are still running in the terminals. Close them anyway?") };
+    app.popup = crate::popups::Popup::confirm(msg, "Close", Box::new(shut));
+}
+
+/// A terminal in every panel without one; the active panel's takes the keyboard.
+pub fn open_all(app: &mut App) {
+    let mut ids = vec![];
+    app.tree.leaves(&mut ids);
+    let active = app.active;
+    for id in ids {
+        if app.panels.get(&id).is_some_and(|p| p.term.shells.is_empty()) {
+            new_shell(app, id, None);
+        }
+        if let Some(p) = app.panels.get_mut(&id) {
+            p.term.focused = id == active;
+        }
+    }
+}
+
+pub fn close_all(app: &mut App) {
+    let ids: Vec<u64> = app.panels.keys().copied().collect();
+    ids.into_iter().for_each(|id| close(app, id));
+}
+
+/// Terminal In Every Panel: opened where missing, or all closed once every panel has one.
+pub fn toggle_all(app: &mut App) {
+    if app.panels.values().all(|p| !p.term.shells.is_empty()) { close_all(app) } else { open_all(app) }
+}
+
+/// A panel split off opens with a terminal while Options has one in every panel and the
+/// others show theirs. The files keep the keyboard.
+pub fn join(app: &mut App, id: u64) {
+    if app.cfg.terminal_everywhere && app.panels.iter().any(|(k, p)| *k != id && !p.term.shells.is_empty()) {
+        new_shell(app, id, None);
+        if let Some(p) = app.panels.get_mut(&id) {
+            p.term.focused = false;
+        }
+    }
+}
+
+/// Another shell in panel `id`, in the folder it shows, shown after the one that was;
+/// `shell` names one other than the one Options has.
+pub fn new_shell(app: &mut App, id: u64, shell: Option<&str>) {
+    let Some(t) = app.panels.get(&id).map(|p| p.tab()) else { return };
     let (here, dir) = (t.path.clone(), place(t).unwrap_or_else(crate::fsx::home));
-    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
-    let mut cmd = Command::new(shell);
+    let prog = match program(app, shell) {
+        Ok(p) => p,
+        Err(e) => return app.toast(format!("Couldn't start a terminal: {e}")),
+    };
+    let mut cmd = Command::new(prog);
     cmd.current_dir(&dir);
-    let (cols, rows) = app.terminal.size;
+    let height = app.terminal_height;
+    let Some(pane) = app.panels.get_mut(&id).map(|p| &mut p.term) else { return };
+    if pane.shells.is_empty() && height > 0.0 {
+        pane.height = height;
+    }
+    let (cols, rows) = pane.size;
     match Pty::spawn(cmd, cols, rows, app.ctx.clone()) {
         Ok(p) => {
             let now = app.ctx.input(|i| i.time);
-            let pane = &mut app.terminal;
             let at = if pane.shells.is_empty() { 0 } else { pane.cur + 1 };
-            let id = pane.next_id;
+            let n = pane.next_id;
             pane.next_id += 1;
-            pane.shells.insert(at, Shell { pty: p, id, seen: here.clone(), dir, sel: None, find: None, born: now, full: String::new(), short: String::new(), named: u64::MAX, tab_w: 0.0 });
+            pane.shells.insert(at, Shell { pty: p, id: n, seen: here.clone(), dir, sel: None, find: None, born: now, full: String::new(), short: String::new(), named: u64::MAX, tab_w: 0.0 });
             pane.show(at, &here);
             (pane.fading, pane.focused, pane.blink) = (None, true, now);
         }
@@ -426,27 +538,25 @@ pub fn new_shell(app: &mut App) {
     }
 }
 
-/// Close the whole pane: every shell is hung up.
-fn close(app: &mut App) {
-    let pane = &mut app.terminal;
+/// Close a panel's whole pane: every shell is hung up.
+pub fn close(app: &mut App, id: u64) {
+    let Some(pane) = app.panels.get_mut(&id).map(|p| &mut p.term).filter(|t| !t.shells.is_empty()) else { return };
     pane.fading = pane.pty().map(|p| p.shared.clone());
     pane.fading_name = pane.shells.get(pane.cur).map(|s| s.full.clone()).unwrap_or_default();
     pane.shells.clear();
     pane.cur = 0;
     (pane.focused, pane.hover, pane.held) = (false, None, None);
-    app.ctx.memory_mut(|m| m.surrender_focus(id()));
+    app.ctx.memory_mut(|m| m.surrender_focus(key(id)));
 }
 
-/// Close shell `i`; the last one closes the pane.
-pub fn close_shell(app: &mut App, i: usize) {
-    if app.terminal.shells.len() <= 1 {
-        if !app.terminal.shells.is_empty() {
-            close(app);
-        }
-        return;
+/// Close shell `i` of panel `id`; the last one closes the pane.
+pub fn close_shell(app: &mut App, id: u64, i: usize) {
+    let Some(p) = app.panels.get_mut(&id) else { return };
+    if p.term.shells.len() <= 1 {
+        return close(app, id);
     }
-    let seen = app.panels.get(&app.active).map(|p| p.tab().path.clone()).unwrap_or_default();
-    let pane = &mut app.terminal;
+    let seen = p.tab().path.clone();
+    let pane = &mut p.term;
     if i >= pane.shells.len() {
         return;
     }
@@ -464,10 +574,11 @@ pub fn close_shell(app: &mut App, i: usize) {
     }
 }
 
-/// The shell `d` places after (or before) the one shown, round the end.
+/// The active panel's shell `d` places after (or before) the one shown, round the end.
 pub fn switch(app: &mut App, d: isize) {
-    let seen = app.panels.get(&app.active).map(|p| p.tab().path.clone()).unwrap_or_default();
-    let pane = &mut app.terminal;
+    let Some(p) = app.panels.get_mut(&app.active) else { return };
+    let seen = p.tab().path.clone();
+    let pane = &mut p.term;
     let n = pane.shells.len();
     if n == 0 {
         return;
@@ -479,35 +590,68 @@ pub fn switch(app: &mut App, d: isize) {
 
 /// Open the find bar on the shell shown, or put the keyboard back in it.
 pub fn find(app: &mut App) {
-    let pane = &mut app.terminal;
+    let Some(pane) = app.panels.get_mut(&app.active).map(|p| &mut p.term) else { return };
     let Some(s) = pane.shells.get_mut(pane.cur) else { return };
     let f = s.find.get_or_insert_with(|| Find { bar: Finder::new(String::new()), hits: vec![], key: (String::new(), u64::MAX, false), at: f64::MIN, cur: 0 });
     f.bar.focus = true;
     pane.focused = true;
 }
 
-fn id() -> Id {
-    Id::new("terminal")
+fn key(panel: u64) -> Id {
+    Id::new(("terminal", panel))
 }
 
-/// Room the pane takes at the bottom of `full`, with the gap above it.
-pub fn room(app: &App, full: Rect) -> f32 {
-    if app.terminal.shells.is_empty() {
+/// Room the files keep above the pane, when the panel has it to give.
+const FILES_H: f32 = 72.0;
+
+/// The height the pane goes to in a panel whose files and pane share `room`.
+fn goal(pane: &Pane, room: f32) -> f32 {
+    if pane.shells.is_empty() {
         return 0.0;
     }
-    let gap = crate::kit::gutter();
-    let most = (full.height() - crate::panel::MIN_PANEL_H - gap).max(MIN_H);
-    app.terminal.height.clamp(MIN_H, most).min(full.height() * 0.8) + gap
+    pane.height.clamp(MIN_H, (room - FILES_H).max(MIN_H)).min(room * 0.85).round()
 }
 
-/// Follow the folder the active panel shows: with the shell at its prompt, it goes
+/// The part of `body` (what is between a panel's toolbar and its status bar) that panel
+/// `id`'s pane has now, sliding open and shut.
+pub fn part(app: &App, ctx: &egui::Context, id: u64, body: Rect) -> Rect {
+    let want = app.panels.get(&id).map_or(0.0, |p| goal(&p.term, body.height()));
+    let drag = ctx.is_being_dragged(divider(id));
+    let h = if app.cfg.animations { ctx.animate_value_with_time(Id::new(("terminal h", id)), want, if drag { 0.0 } else { 0.13 }) } else { want };
+    Rect::from_min_max(pos2(body.left(), (body.bottom() - h.min(body.height()).max(0.0)).round()), body.max)
+}
+
+fn divider(panel: u64) -> Id {
+    Id::new(("terminal divider", panel))
+}
+
+/// Shells of panes whose panels went (another layout, a panel's only tab moved out of it)
+/// go on in the panels there are now, pane for pane; what is left over joins the last.
+/// Then a pane opens where the layout had one and none came along.
+pub fn rehome(app: &mut App, old: Vec<Pane>, wanted: &[u64]) {
+    let mut ids = vec![];
+    app.tree.leaves(&mut ids);
+    for (i, pane) in old.into_iter().filter(|p| !p.shells.is_empty()).enumerate() {
+        let Some(p) = ids.get(i).or(ids.last()).and_then(|id| app.panels.get_mut(id)) else { return };
+        p.term.adopt(pane);
+    }
+    for &id in wanted {
+        if app.panels.get(&id).is_some_and(|p| p.term.shells.is_empty()) {
+            new_shell(app, id, None);
+            if let Some(p) = app.panels.get_mut(&id) {
+                p.term.focused = false;
+            }
+        }
+    }
+}
+
+/// Follow the folder the pane's panel shows: with the shell at its prompt, it goes
 /// there, typed as a command with a space before it (which keeps it out of the history
 /// where HISTCONTROL ignores such lines). Only the shell shown follows: one put away in
 /// another tab is left where it was working, and a long job in it is never typed into.
-fn follow(app: &mut App) {
-    let Some(t) = app.panels.get(&app.active).map(|p| p.tab()) else { return };
-    let cur = app.terminal.cur;
-    let Some(sh) = app.terminal.shells.get_mut(cur).filter(|s| t.path != s.seen) else { return };
+fn follow(p: &mut crate::panel::Panel) {
+    let t = &p.tabs[p.active.min(p.tabs.len() - 1)];
+    let Some(sh) = p.term.shells.get_mut(p.term.cur).filter(|s| t.path != s.seen) else { return };
     sh.seen = t.path.clone();
     let Some(dir) = place(t) else { return };
     if !sh.pty.idle() || sh.pty.cwd().as_deref() == Some(dir.as_path()) {
@@ -520,16 +664,24 @@ fn follow(app: &mut App) {
 }
 
 /// Shells that ended go; when the last one has, the pane closes.
-fn reap(app: &mut App) {
-    if !app.terminal.shells.iter().any(|s| s.pty.shared.ended()) {
-        return;
+fn reap(app: &mut App, id: u64) {
+    while let Some(i) = app.panels.get(&id).and_then(|p| p.term.shells.iter().position(|s| s.pty.shared.ended())) {
+        close_shell(app, id, i);
     }
-    if app.terminal.shells.iter().all(|s| s.pty.shared.ended()) {
-        return close(app);
-    }
-    while let Some(i) = app.terminal.shells.iter().position(|s| s.pty.shared.ended()) {
-        close_shell(app, i);
-    }
+}
+
+/// The key a command has inside a terminal without being given one (the shells' own, as
+/// most terminals have them), until Options or the palette gives it others.
+pub fn own_key(c: Cmd, cfg: &crate::config::Config) -> Option<&'static str> {
+    let k = match c {
+        Cmd::NewTerminal => "Ctrl+Shift+T",
+        Cmd::CloseTerminal => "Ctrl+Shift+W",
+        Cmd::NextTerminal => "Ctrl+Shift+PageDown",
+        Cmd::PrevTerminal => "Ctrl+Shift+PageUp",
+        Cmd::FindInTerminal => "Ctrl+Shift+F",
+        _ => return None,
+    };
+    (!cfg.hotkeys.contains_key(c.info().id)).then_some(k)
 }
 
 /// Keys while the terminal has the keyboard: all go to the shell, but for the command
@@ -537,9 +689,11 @@ fn reap(app: &mut App) {
 /// W and PageUp/PageDown for its shells, Ctrl+Shift+F to find, Shift+PageUp/PageDown,
 /// Home and End through the scrollback.
 pub fn keys(app: &mut App, ctx: &egui::Context, events: &[Event]) {
-    let cur = app.terminal.cur;
-    let Some(sh) = app.terminal.shells.get_mut(cur) else {
-        app.terminal.focused = false;
+    let App { panels, active, keymap, actions, cfg, .. } = app;
+    let Some(pane) = panels.get_mut(active).map(|p| &mut p.term) else { return };
+    let cur = pane.cur;
+    let Some(sh) = pane.shells.get_mut(cur) else {
+        pane.focused = false;
         return;
     };
     // The find field has the keyboard (Enter steps, Escape gives it back to the shell).
@@ -549,8 +703,8 @@ pub fn keys(app: &mut App, ctx: &egui::Context, events: &[Event]) {
                 if *key == Key::Escape && !m.any() {
                     sh.find = None;
                     ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-                } else if let (Some(c @ Cmd::TerminalPanel), _) = app.keymap.lookup(&[Chord::from_key(*key, *m)]) {
-                    app.actions.push(Action::Cmd(c));
+                } else if let (Some(c @ Cmd::TerminalPanel), _) = keymap.lookup(&[Chord::from_key(*key, *m)]) {
+                    actions.push(Action::Cmd(c));
                     ctx.input_mut(|i| i.consume_key(*m, *key));
                 }
             }
@@ -567,15 +721,10 @@ pub fn keys(app: &mut App, ctx: &egui::Context, events: &[Event]) {
     for ev in events {
         match ev {
             Event::Key { key, pressed: true, modifiers: m, .. } => {
-                let mine = match key {
-                    Key::T => Some(Cmd::NewTerminal),
-                    Key::W => Some(Cmd::CloseTerminal),
-                    Key::PageDown => Some(Cmd::NextTerminal),
-                    Key::PageUp => Some(Cmd::PrevTerminal),
-                    Key::F => Some(Cmd::FindInTerminal),
-                    _ => None,
-                }
-                .filter(|_| (m.ctrl || m.command) && m.shift && !m.alt);
+                let chord = Chord::from_key(*key, *m);
+                let mine = [Cmd::NewTerminal, Cmd::CloseTerminal, Cmd::NextTerminal, Cmd::PrevTerminal, Cmd::FindInTerminal]
+                    .into_iter()
+                    .find(|&c| own_key(c, cfg).and_then(crate::commands::parse_chord) == Some(chord));
                 let back = match key {
                     Key::PageUp => Some(rows.saturating_sub(1).max(1) as isize),
                     Key::PageDown => Some(-(rows.saturating_sub(1).max(1) as isize)),
@@ -584,10 +733,10 @@ pub fn keys(app: &mut App, ctx: &egui::Context, events: &[Event]) {
                     _ => None,
                 }
                 .filter(|_| m.shift && !m.ctrl && !m.command && !m.alt && !alt);
-                if let (Some(c @ (Cmd::TerminalPanel | Cmd::NextTab | Cmd::PrevTab)), _) = app.keymap.lookup(&[Chord::from_key(*key, *m)]) {
-                    app.actions.push(Action::Cmd(c));
-                } else if let Some(c) = mine {
-                    app.actions.push(Action::Cmd(c));
+                // F1 alone is a full-screen program's (its help), not the cheatsheet's.
+                let bound = keymap.lookup(&[chord]).0.filter(|&c| passes(c) && (chord.ctrl || chord.alt || !alt || c == Cmd::TerminalPanel));
+                if let Some(c) = bound.or(mine) {
+                    actions.push(Action::Cmd(c));
                 } else if let Some(d) = back {
                     pty.shared.term().screen.scroll_view(d);
                 } else if (m.ctrl && m.shift && *key == Key::V) || (m.shift && !m.ctrl && *key == Key::Insert) {
@@ -618,9 +767,18 @@ pub fn keys(app: &mut App, ctx: &egui::Context, events: &[Event]) {
     if !out.is_empty() {
         pty.shared.term().screen.scroll = 0;
         pty.write(&out);
-        app.terminal.blink = ctx.input(|i| i.time);
+        pane.blink = ctx.input(|i| i.time);
     }
     ctx.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Key { .. } | Event::Text(_) | Event::Copy | Event::Cut | Event::Paste(_) | Event::Ime(_))));
+}
+
+/// Commands whose hotkeys work while a shell has the keyboard: the terminal's own, the
+/// tabs' and the cheatsheet.
+fn passes(c: Cmd) -> bool {
+    matches!(
+        c,
+        Cmd::TerminalPanel | Cmd::TerminalAll | Cmd::NewTerminal | Cmd::NewTerminalBash | Cmd::NewTerminalZsh | Cmd::CloseTerminal | Cmd::NextTerminal | Cmd::PrevTerminal | Cmd::FindInTerminal | Cmd::NextTab | Cmd::PrevTab | Cmd::Cheatsheet
+    )
 }
 
 /// Pasted text: line breaks as Enter sends them, marked as pasted when the program asked.
@@ -742,23 +900,74 @@ fn color(code: u16, ansi: &[Color32; 16], default: Color32) -> Color32 {
     }
 }
 
-/// Draw the pane under the panels, whose lowest edge is at `above` (it eases with them
-/// as the pane opens and closes), with the divider that resizes it.
-pub fn pane(app: &mut App, ui: &mut Ui, full: Rect, above: f32) {
-    follow(app);
-    reap(app);
-    // A card of its own under the panels', a gutter below them.
-    let gap = crate::kit::gutter();
-    let rect = Rect::from_min_max(pos2(full.left(), above + gap), full.max);
+/// Draw panel `id`'s pane in `rect` (its `part` of `body`), with the divider that resizes
+/// it. `ends`: the size `body` is easing to. `foot`: the status bar is under it, else it is at the card's rounded foot.
+pub fn pane(app: &mut App, ui: &mut Ui, id: u64, body: Rect, rect: Rect, ends: Vec2, foot: bool) {
+    if let Some(p) = app.panels.get_mut(&id) {
+        follow(p);
+    }
+    reap(app, id);
+    // Out of its panel while it is drawn, so the rest of the app can be read beside it.
+    let Some(mut pane) = app.panels.get_mut(&id).map(|p| std::mem::replace(&mut p.term, Pane::new(0.0))) else { return };
+    let asked = draw(app, ui, id, &mut pane, body, rect, ends, foot);
+    if let Some(p) = app.panels.get_mut(&id) {
+        p.term = pane;
+    }
+    match asked.tab {
+        Some(Tabbed::Show(i)) => {
+            if let Some(p) = app.panels.get_mut(&id) {
+                let seen = p.tab().path.clone();
+                p.term.show(i, &seen);
+                p.term.focused = true;
+            }
+        }
+        Some(Tabbed::Close(i)) => close_shell(app, id, i),
+        Some(Tabbed::New) => new_shell(app, id, None),
+        None => {}
+    }
+    match asked.open {
+        Some(Open::Url(u)) => {
+            if let Err(e) = crate::mime::open_uri(&u) {
+                app.toast(format!("Couldn't open {u}: {e}"));
+            }
+        }
+        Some(Open::Path(p, false, Some(line))) => match crate::editor::open_at(&app.cfg.editor, &p, Some(line)) {
+            Ok(label) => app.toast(format!("Opened {}:{line} in {label}", p.file_name().map_or(p.display().to_string(), |n| n.to_string_lossy().into_owned()))),
+            // No editor to start: the file selected in its folder, its preview at the line.
+            Err(e) => {
+                app.toast(e);
+                app.show_at_line(p, line);
+            }
+        },
+        // A folder opens in the panel, a file shows selected in its own.
+        Some(Open::Path(p, ..)) => app.actions.push(Action::Navigate { panel: id, path: p }),
+        None => {}
+    }
+    if asked.close {
+        close(app, id);
+    }
+}
+
+/// What was clicked in a pane, acted on once it is back in its panel.
+#[derive(Default)]
+struct Asked {
+    tab: Option<Tabbed>,
+    open: Option<Open>,
+    close: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw(app: &mut App, ui: &mut Ui, panel: u64, pane: &mut Pane, whole: Rect, rect: Rect, ends: Vec2, foot: bool) -> Asked {
     let pal = app.pal;
     let (animations, round) = (app.cfg.animations, app.cfg.round_corners);
     let modal = !matches!(app.popup, crate::popups::Popup::None);
-    let pane = &mut app.terminal;
     if rect.height() < 1.0 {
-        pane.fading = None;
-        return;
+        if pane.shells.is_empty() {
+            pane.fading = None;
+        }
+        return Asked::default();
     }
-    let Some(shared) = pane.pty().map(|p| p.shared.clone()).or_else(|| pane.fading.clone()) else { return };
+    let Some(shared) = pane.pty().map(|p| p.shared.clone()).or_else(|| pane.fading.clone()) else { return Asked::default() };
     let open = !pane.shells.is_empty();
     let ctx = ui.ctx().clone();
     let now = ctx.input(|i| i.time);
@@ -768,48 +977,50 @@ pub fn pane(app: &mut App, ui: &mut Ui, full: Rect, above: f32) {
         pane.focused = open && rect.contains(p);
         pane.blink = now;
     }
-    let focused = pane.focused && !modal;
+    let focused = pane.focused && !modal && panel == app.active;
     let finding = pane.shells.get(pane.cur).and_then(|s| s.find.as_ref()).is_some_and(|f| f.bar.focused || f.bar.focus);
     ctx.memory_mut(|m| {
         if focused && !finding {
-            m.request_focus(id());
-            m.set_focus_lock_filter(id(), egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true });
-        } else if m.has_focus(id()) {
-            m.surrender_focus(id());
+            m.request_focus(key(panel));
+            m.set_focus_lock_filter(key(panel), egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true });
+        } else if m.has_focus(key(panel)) {
+            m.surrender_focus(key(panel));
         }
     });
     // The divider.
     if open {
-        let handle = Rect::from_center_size(pos2(rect.center().x, rect.top() - gap / 2.0), vec2(rect.width(), 6.0));
-        let resp = ui.interact(handle, Id::new("terminal divider"), Sense::drag());
+        let handle = Rect::from_center_size(pos2(rect.center().x, rect.top()), vec2(rect.width(), 6.0));
+        let resp = ui.interact(handle, divider(panel), Sense::click_and_drag());
         if resp.hovered() || resp.dragged() {
             ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
             crate::ui::divider_grip(ui.painter(), handle, false, resp.dragged(), &pal);
         }
         if let Some(p) = resp.interact_pointer_pos().filter(|_| resp.dragged()) {
-            pane.height = full.bottom() - p.y;
+            pane.height = whole.bottom() - p.y;
+            app.terminal_height = pane.height;
         }
         if resp.double_clicked() {
             pane.height = DEFAULT_H;
+            app.terminal_height = DEFAULT_H;
         }
     }
     let rad = if round { crate::theme::R_LG } else { 0 };
-    // The card's rim lights up with the accent while the shell has the keyboard, as the
-    // panel with it does. Its contents keep a pad inside the edge, so the rim goes on now.
-    let p = ui.painter().clone();
-    crate::kit::card_surface(&p, rect, CornerRadius::same(rad), pal.panel, crate::theme::Elevation::Card, &pal);
+    // A part of the panel's card: its header strip in the bars' colour, the screen under
+    // it. The strip's top line lights up with the accent while the shell has the keyboard.
     let p = ui.painter_at(rect);
     let body = Rect::from_min_max(pos2(rect.left(), rect.top() + HEADER_H), rect.max);
-    p.rect_filled(body, CornerRadius { nw: 0, ne: 0, sw: rad, se: rad }, pal.bg);
+    let low = if foot { 0 } else { rad };
+    p.rect_filled(Rect::from_min_max(rect.min, pos2(rect.right(), body.top())), CornerRadius::ZERO, pal.bar);
+    p.rect_filled(body, CornerRadius { nw: 0, ne: 0, sw: low, se: low }, pal.bg);
     p.line_segment([body.left_top(), body.right_top()], Stroke::new(1.0_f32, pal.hairline));
-    crate::kit::card_edge(&p, rect, CornerRadius::same(rad), if focused { 1.0 } else { 0.0 }, &pal);
+    let lit = if focused { Stroke::new(if pal.strong { 3.0_f32 } else { 2.0 }, pal.hairline_active()) } else { Stroke::new(1.0_f32, pal.hairline) };
+    p.line_segment([pos2(rect.left(), rect.top() + 0.5), pos2(rect.right(), rect.top() + 0.5)], lit);
     let font = FontId::monospace(app.cfg.inspector_font_size);
     let (cw, row_h) = ui.fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font).round()));
     // The size the pane is going to (not the one it eases through): the shells are told once.
-    let goal = room(app, full) - gap - HEADER_H - 2.0 * PAD;
-    let cols = ((full.width() - 2.0 * PAD) / cw).floor().max(2.0) as usize;
+    let goal = goal(pane, ends.y) - HEADER_H - 2.0 * PAD;
+    let cols = ((ends.x - 2.0 * PAD) / cw).floor().max(2.0) as usize;
     let rows = (goal / row_h).floor().max(1.0) as usize;
-    let pane = &mut app.terminal;
     if open && (cols, rows) != pane.size {
         for s in &mut pane.shells {
             s.pty.resize(cols, rows);
@@ -824,16 +1035,19 @@ pub fn pane(app: &mut App, ui: &mut Ui, full: Rect, above: f32) {
     // ------------------------------------------------ header
     let hdr = Rect::from_min_max(rect.min, pos2(rect.right(), body.top()));
     let mut hui = ui.new_child(UiBuilder::new().max_rect(hdr.shrink2(vec2(6.0, 3.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    hui.set_clip_rect(hdr.intersect(ui.clip_rect()));
+    hui.set_clip_rect(hdr.intersect(rect).intersect(ui.clip_rect()));
+    // While the pane slides open, nothing to click until the whole strip is above the
+    // status bar: a button would reach over the ones there.
+    let fits = hdr.bottom() <= rect.bottom();
     let mut closing = false;
     let many = pane.shells.len() > 1;
-    if open && crate::ui::glyph_button_as(&mut hui, Glyph::Close, if many { "Close all terminals" } else { "Close terminal" }, true, &pal, "terminal close").clicked() {
+    if open && fits && crate::ui::glyph_button_as(&mut hui, Glyph::Close, if many { "Close all terminals" } else { "Close terminal" }, true, &pal, "terminal close").clicked() {
         closing = true;
     }
     hui.add_space(4.0);
     pane.shells.iter_mut().for_each(name);
     let mut tabbed = None;
-    if many {
+    if many && fits {
         tabbed = strip(&mut hui, hdr, body, pane, &pal, rad, animations, now, &app.keymap);
     } else {
         let title = pane.shells.first().map_or(pane.fading_name.as_str(), |s| s.full.as_str());
@@ -893,7 +1107,7 @@ pub fn pane(app: &mut App, ui: &mut Ui, full: Rect, above: f32) {
         pane.shells[pane.cur].find = None;
     }
     // ------------------------------------------------ pointer
-    let resp = ui.interact(view, id(), Sense::click_and_drag());
+    let resp = ui.interact(view, key(panel), Sense::click_and_drag());
     let shown = (((view.bottom() - y0) / row_h).ceil().max(0.0) as usize).min(s.rows);
     let cell = |s: &vt::Screen, p: Pos2| (((p.x - x0) / cw).floor().clamp(0.0, (s.cols - 1) as f32) as usize, ((p.y - y0) / row_h).floor().clamp(first.min(s.rows - 1) as f32, (s.rows - 1) as f32) as usize);
     let at = |s: &vt::Screen, p: Pos2| {
@@ -1151,37 +1365,7 @@ pub fn pane(app: &mut App, ui: &mut Ui, full: Rect, above: f32) {
         }
     }
     drop(term);
-    match tabbed {
-        Some(Tabbed::Show(i)) => {
-            let seen = app.panels.get(&app.active).map(|p| p.tab().path.clone()).unwrap_or_default();
-            app.terminal.show(i, &seen);
-            app.terminal.focused = true;
-        }
-        Some(Tabbed::Close(i)) => close_shell(app, i),
-        Some(Tabbed::New) => new_shell(app),
-        None => {}
-    }
-    match opening {
-        Some(Open::Url(u)) => {
-            if let Err(e) = crate::mime::open_uri(&u) {
-                app.toast(format!("Couldn't open {u}: {e}"));
-            }
-        }
-        Some(Open::Path(p, false, Some(line))) => match crate::editor::open_at(&app.cfg.editor, &p, Some(line)) {
-            Ok(label) => app.toast(format!("Opened {}:{line} in {label}", p.file_name().map_or(p.display().to_string(), |n| n.to_string_lossy().into_owned()))),
-            // No editor to start: the file selected in its folder, its preview at the line.
-            Err(e) => {
-                app.toast(e);
-                app.show_at_line(p, line);
-            }
-        },
-        // A folder opens in the panel, a file shows selected in its own.
-        Some(Open::Path(p, ..)) => app.actions.push(Action::Navigate { panel: app.active, path: p }),
-        None => {}
-    }
-    if closing {
-        close(app);
-    }
+    Asked { tab: tabbed, open: opening, close: closing }
 }
 
 /// Name a shell again when its screen changed (see `Shell::full`). Without a title its
@@ -1362,7 +1546,7 @@ fn strip(ui: &mut Ui, hdr: Rect, body: Rect, pane: &mut Pane, pal: &Palette, rad
                 for (x, dir) in [(full.left(), -1.0f32), (full.right(), 1.0)] {
                     let foot = Rect::from_min_max(pos2(x.min(x + dir * f), full.bottom() - f), pos2(x.max(x + dir * f), full.bottom()));
                     p.rect_filled(foot, CornerRadius::ZERO, pal.bg);
-                    p.circle_filled(pos2(x + dir * f, full.bottom() - f), f, pal.panel);
+                    p.circle_filled(pos2(x + dir * f, full.bottom() - f), f, pal.bar);
                 }
             }
         } else if hovered {

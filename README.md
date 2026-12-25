@@ -38,10 +38,10 @@ cargo build --release
 ```
 
 `--install` puts Maia in `~/.local/bin` and your app launcher, and `--uninstall` takes
-it out again. To have other apps open folders in Maia, turn on Options > Startup &
-system > Default file manager, or run `maia --set-default`.
+it out again. To have other apps open folders in Maia, and open and save files with it,
+turn on Options > Startup & system > Default file manager, or run `maia --set-default`.
 
-Maia can also be the Open and Save dialog of apps that ask the desktop portal for a
+Maia can be the Open and Save dialog alone of apps that ask the desktop portal for a
 file: turn on Options > Startup & system > Open and save dialog, or run
 `maia --set-picker` (`--unset-picker` gives it back). Chromium, Electron, Flatpak apps
 and GTK 4.18 or later ask the portal by themselves; Firefox does with
@@ -57,6 +57,23 @@ documents), ImageMagick (editing and converting pictures), `git`, `gio` (network
 places), `udisksctl` (drives), `pkexec` (administrator retries), `sqlite3`, TeX
 (formulas in Markdown), `ollama` (search by meaning) and your desktop's thumbnailers.
 
+## What this fork adds
+
+- **A terminal under each panel**: a button on every status bar opens bash, zsh or your
+  login shell right above it. One split, some or all of them can have one.
+- **Pitch Black**: a true black theme for OLED screens, its bars a trace of the accent.
+- **An accent color for each theme**, any you like.
+- **Extract To…**: unpack an archive into any folder, not just beside it.
+- **No window buttons**, for tiling window managers.
+- **Several windows**: each launch can open its own.
+- **Small windows for other apps**: once Maia is the default file manager, their Open and
+  Save dialogs and "Show in folder" get just the sidebar, the path and the list.
+- **Every shortcut in Options**, to change, add or remove.
+- **A cheatsheet**: F1 keeps the shortcuts in sight beside the files while you work.
+
+[docs/FEATURES.md](docs/FEATURES.md) has the details: where each one is, its keys and its
+settings.
+
 ## Use
 
 ```bash
@@ -68,8 +85,8 @@ Start typing to filter the folder you are in. The filter also takes conditions:
 `ext:jpg,png`, `owner:root`, `*.rs`, `/^IMG_\d+/`, a `"quoted phrase"`. `a | b` (or
 `OR`) is either, `-draft` (or `NOT`) leaves out, and parentheses group. Save As Smart
 Folder keeps the whole filter in the sidebar. Every command is in the palette,
-Ctrl+Shift+P, with its hotkey, and every hotkey can be changed there. Some to start
-with:
+Ctrl+Shift+P, with its hotkey, and every hotkey can be changed there or in Options >
+Shortcuts. Some to start with:
 
 | Action | Keys |
 |---|---|
@@ -79,7 +96,8 @@ with:
 | Split right, split below, switch panel | Ctrl+Shift+S, Ctrl+S, Tab |
 | Preview, pictures full window, on a calendar | Space, F3, Shift+F3 |
 | Find in the preview, edit it there | Ctrl+F, Shift+F4 |
-| Terminal under the files | Ctrl+` |
+| Terminal under this panel's files | Ctrl+` |
+| Shortcuts beside the files | F1 |
 | Find anywhere in home, in this project | Ctrl+K, Ctrl+O |
 | Every file below this folder | Ctrl+E |
 | Only what git marks as changed | Ctrl+Shift+G |
@@ -91,8 +109,9 @@ with:
 | Options | Ctrl+, |
 
 The first start shows a short tour, and the first start after an update shows what is
-new; both are in the palette too. Opening a folder from another app while Maia runs
-adds a tab to that window.
+new; both are in the palette too. A folder opened from another app gets a small window of
+its own, or a tab in the open one with Options > Startup & system > Own window for other
+apps off.
 
 Options > Startup & system > Check for updates fetches a newer release, checks it
 against its checksum and runs it once before swapping it in; `maia --update` does the

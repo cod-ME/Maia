@@ -1,6 +1,6 @@
 //! Copy To… and Move To…: Go To picks the folder, and the copy or move then goes the way
 //! F5 and F6 send theirs, through `App::begin_transfer` (conflicts asked, queued per
-//! disk, undone).
+//! disk, undone). Extract To… picks its folder the same way, or makes the one typed.
 
 use std::path::{Path, PathBuf};
 
@@ -19,11 +19,17 @@ pub struct Dest {
     pub mv: bool,
     /// Why the folder chosen last was refused, shown until the input changes.
     pub refused: Option<String>,
+    /// Extract To…: archives and what to take out of each (nothing named: all of it).
+    pub extract: Vec<(PathBuf, Vec<PathBuf>)>,
 }
 
 impl Dest {
+    pub fn extracts(&self) -> bool {
+        !self.extract.is_empty()
+    }
+
     pub fn title(&self) -> String {
-        let verb = if self.mv { "Move" } else { "Copy" };
+        let verb = if self.extracts() { "Extract" } else if self.mv { "Move" } else { "Copy" };
         match self.srcs.as_slice() {
             [one] => format!("{verb} “{}” to…", one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| one.display().to_string())),
             v => format!("{verb} {} items to…", v.len()),
@@ -46,7 +52,64 @@ pub fn open(app: &mut App, mv: bool) {
         app.toast(if mv { "Select what to move" } else { "Select what to copy" });
         return;
     }
-    app.popup = Popup::goto_dest(Dest { srcs, mv, refused: None });
+    app.popup = Popup::goto_dest(Dest { srcs, mv, refused: None, extract: vec![] });
+}
+
+/// Go To opened to pick where the selected archives are unpacked, or, inside one, what is
+/// selected of it (all of it when nothing is).
+pub fn open_extract(app: &mut App) {
+    if !crate::archive::available() {
+        return app.toast(crate::archive::EXTRACT_NEEDS);
+    }
+    let t = app.tab();
+    let targets = t.targets();
+    let (srcs, extract) = match t.archive.clone() {
+        Some(a) => {
+            let members: Vec<PathBuf> = targets.iter().filter_map(|p| p.strip_prefix(&a).ok().map(Path::to_path_buf)).collect();
+            (if members.is_empty() { vec![a.clone()] } else { targets }, vec![(a, members)])
+        }
+        None => {
+            let v: Vec<PathBuf> = targets.into_iter().filter(|p| p.file_name().is_some_and(|n| crate::archive::is_archive(&n.to_string_lossy())) && p.is_file()).collect();
+            let jobs = v.iter().map(|a| (a.clone(), vec![])).collect();
+            (v, jobs)
+        }
+    };
+    if srcs.is_empty() {
+        return app.toast("Select an archive to extract");
+    }
+    app.popup = Popup::goto_dest(Dest { srcs, mv: false, refused: None, extract });
+}
+
+/// Start unpacking into `to`, made when only its last part is missing; or why not.
+fn extract_into(app: &mut App, d: &Dest, to: PathBuf) -> Result<(), String> {
+    if tab::is_place(&to) || tab::drive_dev(&to).is_some() {
+        return Err("Pick a folder".into());
+    }
+    if in_trash(&to) {
+        return Err("Not into the trash".into());
+    }
+    if crate::archive::split(&to).is_some() {
+        return Err("Pick a folder outside archives".into());
+    }
+    if !to.exists() {
+        if !to.is_absolute() || !to.parent().is_some_and(Path::is_dir) {
+            return Err(format!("No folder at {}", short(&to)));
+        }
+        std::fs::create_dir(&to).map_err(|e| format!("Couldn't make {}: {}", short(&to), crate::fsx::plain_error(&e.to_string())))?;
+    } else if !to.is_dir() {
+        return Err(format!("{} is not a folder", short(&to)));
+    }
+    let c = std::ffi::CString::new(to.as_os_str().as_encoded_bytes()).map_err(|_| "Pick a folder".to_string())?;
+    // SAFETY: a nul-terminated path that lives through the call.
+    if unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) } != 0 {
+        return Err(format!("You don't have permission to write in {}", short(&to)));
+    }
+    remember(&mut app.ud, &to);
+    app.ud_dirty = true;
+    for (archive, members) in d.extract.clone() {
+        app.actions.push(crate::app::Action::StartJob(crate::ops::OpKind::Extract { archive, members, dest: to.clone() }));
+    }
+    Ok(())
 }
 
 /// A trash folder (the home one or a drive's `.Trash-1000`), or inside one: things go
@@ -98,6 +161,9 @@ pub fn refusal(srcs: &[PathBuf], to: &Path, mv: bool) -> Option<String> {
 
 /// The selection sent into `to`, or why not.
 pub fn send(app: &mut App, d: &Dest, to: PathBuf) -> Result<(), String> {
+    if d.extracts() {
+        return extract_into(app, d, to);
+    }
     if let Some(why) = refusal(&d.srcs, &to, d.mv) {
         return Err(why);
     }
